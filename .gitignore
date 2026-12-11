@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Scratch and bulk pipeline data
+data/explore/
+data/raw/
+data/processed/
