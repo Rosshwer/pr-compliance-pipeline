@@ -1,0 +1,170 @@
+"""Mocked tests for the extract stage: no real network calls are made."""
+import json
+import time
+from datetime import date
+from unittest.mock import patch
+
+import pytest
+import requests
+import responses
+
+from src import extract
+from src.extract import GitHubClient, date_windows, run_extract, search_merged_prs
+
+BASE = "https://api.github.com"
+
+
+@pytest.fixture(autouse=True)
+def no_sleep():
+    """Replace time.sleep so tests run instantly, but record the requested delays."""
+    with patch("src.extract.time.sleep") as fake:
+        yield fake
+
+
+def make_client():
+    return GitHubClient("fake-token", max_retries=3, base_delay=1)
+
+
+@responses.activate
+def test_pagination_follows_link_header():
+    responses.add(responses.GET, f"{BASE}/items", json=[1, 2],
+                  headers={"Link": f'<{BASE}/items?page=2>; rel="next"'})
+    responses.add(responses.GET, f"{BASE}/items?page=2", json=[3, 4],
+                  headers={"Link": f'<{BASE}/items?page=3>; rel="next"'})
+    responses.add(responses.GET, f"{BASE}/items?page=3", json=[5])
+    client = make_client()
+    assert client.get_paged("/items") == [1, 2, 3, 4, 5]
+    assert client.call_count == 3
+
+
+@responses.activate
+def test_pagination_with_items_key():
+    responses.add(responses.GET, f"{BASE}/runs", json={"total_count": 2, "check_runs": [{"n": 1}, {"n": 2}]})
+    assert make_client().get_paged("/runs", items_key="check_runs") == [{"n": 1}, {"n": 2}]
+
+
+@responses.activate
+def test_retries_server_errors_with_exponential_backoff(no_sleep):
+    responses.add(responses.GET, f"{BASE}/x", status=502)
+    responses.add(responses.GET, f"{BASE}/x", status=503)
+    responses.add(responses.GET, f"{BASE}/x", json={"ok": True})
+    client = make_client()
+    assert client.get("/x").json() == {"ok": True}
+    assert client.call_count == 3
+    delays = [c.args[0] for c in no_sleep.call_args_list]
+    assert 1 <= delays[0] < 2.1 and 2 <= delays[1] < 3.1     # roughly 1 s then 2 s (plus jitter)
+
+
+@responses.activate
+def test_gives_up_after_max_retries():
+    responses.add(responses.GET, f"{BASE}/x", status=500)
+    with pytest.raises(requests.HTTPError):
+        make_client().get("/x")
+
+
+@responses.activate
+def test_retries_network_errors():
+    responses.add(responses.GET, f"{BASE}/x", body=requests.ConnectionError("boom"))
+    responses.add(responses.GET, f"{BASE}/x", json={"ok": 1})
+    assert make_client().get("/x").json() == {"ok": 1}
+
+
+@responses.activate
+def test_waits_until_reset_when_primary_rate_limited(no_sleep):
+    reset = str(int(time.time()) + 30)
+    responses.add(responses.GET, f"{BASE}/x", status=403, json={"message": "API rate limit exceeded"},
+                  headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
+    responses.add(responses.GET, f"{BASE}/x", json={"ok": True})
+    client = make_client()
+    assert client.get("/x").json() == {"ok": True}
+    assert client.rate_limit_waits == 1
+    assert 25 <= no_sleep.call_args_list[0].args[0] <= 32
+
+
+@responses.activate
+def test_honours_retry_after_header(no_sleep):
+    responses.add(responses.GET, f"{BASE}/x", status=429, headers={"Retry-After": "7"})
+    responses.add(responses.GET, f"{BASE}/x", json={})
+    make_client().get("/x")
+    assert no_sleep.call_args_list[0].args[0] == 8
+
+
+@responses.activate
+def test_non_rate_limit_403_is_not_retried():
+    responses.add(responses.GET, f"{BASE}/x", status=403, json={"message": "Resource not accessible by personal access token"})
+    client = make_client()
+    with pytest.raises(requests.HTTPError):
+        client.get("/x")
+    assert client.call_count == 1
+
+
+@responses.activate
+def test_sleeps_when_quota_is_nearly_empty(no_sleep):
+    reset = str(int(time.time()) + 20)
+    responses.add(responses.GET, f"{BASE}/x", json={}, headers={"X-RateLimit-Remaining": "3", "X-RateLimit-Reset": reset})
+    make_client().get("/x")
+    assert no_sleep.call_args_list[-1].args[0] >= 19
+
+
+def test_date_windows_cover_range_without_overlap():
+    windows = list(date_windows(date(2026, 12, 1), date(2026, 12, 12), 5))
+    assert windows == [(date(2026, 12, 1), date(2026, 12, 5)),
+                       (date(2026, 12, 6), date(2026, 12, 10)),
+                       (date(2026, 12, 11), date(2026, 12, 12))]
+
+
+@responses.activate
+def test_search_splits_window_when_over_1000_results():
+    def callback(request):
+        q = request.params["q"]
+        wide = "2026-12-01..2026-12-04" in q
+        if wide:
+            body = {"total_count": 1500, "incomplete_results": False, "items": []}
+        elif "2026-12-01..2026-12-02" in q:
+            body = {"total_count": 2, "incomplete_results": False, "items": [{"number": 1}, {"number": 2}]}
+        elif "2026-12-03..2026-12-04" in q:
+            body = {"total_count": 2, "incomplete_results": False, "items": [{"number": 3}, {"number": 4}]}
+        else:
+            raise AssertionError(f"unexpected query {q}")
+        return (200, {}, json.dumps(body))
+    responses.add_callback(responses.GET, f"{BASE}/search/issues", callback=callback, content_type="application/json")
+    result = search_merged_prs(make_client(), "o/r", date(2026, 12, 1), date(2026, 12, 4))
+    assert result == {1, 2, 3, 4}
+
+
+@responses.activate
+def test_search_follows_pagination():
+    responses.add(responses.GET, f"{BASE}/search/issues", json={"total_count": 3, "items": [{"number": 1}, {"number": 2}]},
+                  headers={"Link": f'<{BASE}/search/issues?page=2>; rel="next"'})
+    responses.add(responses.GET, f"{BASE}/search/issues?page=2", json={"total_count": 3, "items": [{"number": 3}]})
+    assert search_merged_prs(make_client(), "o/r", date(2026, 12, 1), date(2026, 12, 1)) == {1, 2, 3}
+
+
+def register_pr(number, sha="abc", reviews=None, runs=None):
+    responses.add(responses.GET, f"{BASE}/repos/o/r/pulls/{number}", json={"number": number, "head": {"sha": sha}})
+    responses.add(responses.GET, f"{BASE}/repos/o/r/pulls/{number}/reviews", json=reviews or [])
+    responses.add(responses.GET, f"{BASE}/repos/o/r/commits/{sha}/check-runs", json={"total_count": len(runs or []), "check_runs": runs or []})
+    responses.add(responses.GET, f"{BASE}/repos/o/r/commits/{sha}/status", json={"state": "success", "statuses": []})
+
+
+@responses.activate
+def test_run_extract_saves_files_caches_and_records_failures(tmp_path):
+    responses.add(responses.GET, f"{BASE}/search/issues",
+                  json={"total_count": 3, "items": [{"number": 10}, {"number": 11}, {"number": 12}]})
+    register_pr(10, "sha10", reviews=[{"state": "APPROVED"}], runs=[{"name": "tests"}])
+    register_pr(11, "sha11")
+    responses.add(responses.GET, f"{BASE}/repos/o/r/pulls/12", status=404, json={"message": "Not Found"})
+
+    client = make_client()
+    manifest = run_extract("o/r", date(2026, 12, 1), date(2026, 12, 1), out_root=str(tmp_path), client=client)
+
+    assert manifest["prs_found"] == 3 and manifest["prs_fetched_this_run"] == 2
+    assert [f["pr_number"] for f in manifest["failures"]] == [12]
+    saved = json.loads((tmp_path / "o__r" / "prs" / "pr_10.json").read_text())
+    assert saved["reviews"][0]["state"] == "APPROVED" and saved["check_runs"][0]["name"] == "tests"
+    assert not list((tmp_path / "o__r" / "prs").glob("*.tmp"))          # no temporary files left
+
+    calls_before = client.call_count
+    second = run_extract("o/r", date(2026, 12, 1), date(2026, 12, 1), out_root=str(tmp_path), client=client)
+    assert second["prs_skipped_already_saved"] == 2                      # cached: only 12 is retried
+    assert client.call_count - calls_before == 1 + 1                     # one search call + the failed PR 12
