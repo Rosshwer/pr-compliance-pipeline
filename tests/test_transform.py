@@ -1,0 +1,222 @@
+"""Offline unit tests for Task 3 (src/transform.py) — one test per edge case."""
+from src.transform import evaluate_checks, evaluate_reviews, is_bot, transform_pr
+
+
+def make_bundle(
+    number=101,
+    author="alice",
+    author_type="User",
+    merged_by="bob",
+    head_sha="sha_head",
+    created_at="2026-12-10T10:00:00Z",
+    merged_at="2026-12-10T12:00:00Z",
+    reviews=None,
+    check_runs=None,
+    statuses=None,
+):
+    """Build a minimal fake PR bundle matching extract.py's output format."""
+    user_obj = None if author is None else {"login": author, "type": author_type}
+    merged_by_obj = None if merged_by is None else {"login": merged_by, "type": "User"}
+    return {
+        "pr": {
+            "number": number,
+            "title": f"Test PR #{number}",
+            "user": user_obj,
+            "merged_by": merged_by_obj,
+            "created_at": created_at,
+            "merged_at": merged_at,
+            "head": {"sha": head_sha},
+            "html_url": f"https://github.com/home-assistant/core/pull/{number}",
+        },
+        "reviews": reviews or [],
+        "check_runs": check_runs or [],
+        "combined_status": {"statuses": statuses or []},
+    }
+
+
+def test_valid_approval_and_passing_checks_is_compliant():
+    bundle = make_bundle(
+        reviews=[{
+            "user": {"login": "bob", "type": "User"},
+            "state": "APPROVED",
+            "submitted_at": "2026-12-10T11:00:00Z",
+            "commit_id": "sha_head",
+        }],
+        check_runs=[
+            {"id": 1, "name": "pytest", "status": "completed", "conclusion": "success"},
+            {"id": 2, "name": "matrix-skip", "status": "completed", "conclusion": "skipped"},
+        ],
+        statuses=[{"context": "CodeRabbit", "state": "success"}],
+    )
+    rec = transform_pr(bundle)
+    assert rec["review_passed"] is True
+    assert rec["approver_count"] == 1
+    assert rec["checks_passed"] is True
+    assert rec["total_checks"] == 3
+    assert rec["passed_checks"] == 3
+    assert rec["failed_checks"] == 0
+    assert rec["compliant"] is True
+    assert rec["time_to_merge_hours"] == 2.0
+
+
+def test_merged_with_no_review_and_self_merge_flag():
+    bundle = make_bundle(author="alice", merged_by="alice", reviews=[])
+    res = evaluate_reviews(bundle["pr"], bundle["reviews"])
+    assert res["review_passed"] is False
+    assert res["approver_count"] == 0
+    assert res["self_merged_without_review"] is True
+
+
+def test_reviewer_changed_mind_latest_decisive_state_wins():
+    # Approved first, then requested changes -> fails
+    rev_fail = [
+        {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "submitted_at": "2026-12-10T10:30:00Z", "commit_id": "sha_head"},
+        {"user": {"login": "bob", "type": "User"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-10T11:30:00Z", "commit_id": "sha_head"},
+    ]
+    res_fail = evaluate_reviews(make_bundle()["pr"], rev_fail)
+    assert res_fail["review_passed"] is False
+    assert res_fail["has_unresolved_changes_requested"] is True
+
+    # Requested changes first, then approved -> passes
+    rev_pass = [
+        {"user": {"login": "bob", "type": "User"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-10T10:30:00Z", "commit_id": "sha_head"},
+        {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "submitted_at": "2026-12-10T11:30:00Z", "commit_id": "sha_head"},
+    ]
+    res_pass = evaluate_reviews(make_bundle()["pr"], rev_pass)
+    assert res_pass["review_passed"] is True
+    assert res_pass["has_unresolved_changes_requested"] is False
+
+
+def test_commented_pending_and_dismissed_reviews():
+    # COMMENTED and PENDING do not overwrite an approval
+    revs = [
+        {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
+        {"user": {"login": "bob", "type": "User"}, "state": "COMMENTED", "submitted_at": "2026-12-10T11:15:00Z", "commit_id": "sha_head"},
+        {"user": {"login": "bob", "type": "User"}, "state": "PENDING", "submitted_at": None, "commit_id": "sha_head"},
+    ]
+    assert evaluate_reviews(make_bundle()["pr"], revs)["review_passed"] is True
+
+    # DISMISSED clears an earlier approval without adding an approval
+    dismissed_revs = revs + [
+        {"user": {"login": "bob", "type": "User"}, "state": "DISMISSED", "submitted_at": "2026-12-10T11:30:00Z", "commit_id": "sha_head"},
+    ]
+    res = evaluate_reviews(make_bundle()["pr"], dismissed_revs)
+    assert res["approver_count"] == 0
+    assert res["review_passed"] is False
+
+
+def test_post_merge_review_is_ignored():
+    revs = [{
+        "user": {"login": "bob", "type": "User"},
+        "state": "APPROVED",
+        "submitted_at": "2026-12-10T12:05:00Z",  # 5 min AFTER merged_at (12:00)
+        "commit_id": "sha_head",
+    }]
+    res = evaluate_reviews(make_bundle()["pr"], revs)
+    assert res["approver_count"] == 0
+    assert res["review_passed"] is False
+
+
+def test_author_self_approval_ignored():
+    revs = [{
+        "user": {"login": "alice", "type": "User"},
+        "state": "APPROVED",
+        "submitted_at": "2026-12-10T11:00:00Z",
+        "commit_id": "sha_head",
+    }]
+    res = evaluate_reviews(make_bundle(author="alice")["pr"], revs)
+    assert res["approver_count"] == 0
+    assert res["review_passed"] is False
+
+
+def test_bot_reviewer_ignored_and_bot_author_needs_human():
+    bot_rev = [{
+        "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"},
+        "state": "APPROVED",
+        "submitted_at": "2026-12-10T11:00:00Z",
+        "commit_id": "sha_head",
+    }]
+    # Bot-only review fails
+    bundle_bot_only = make_bundle(author="dependabot[bot]", author_type="Bot", reviews=bot_rev)
+    rec1 = transform_pr(bundle_bot_only)
+    assert rec1["author_is_bot"] is True
+    assert rec1["review_passed"] is False
+
+    # Bot review + human approval passes
+    human_rev = [{
+        "user": {"login": "bob", "type": "User"},
+        "state": "APPROVED",
+        "submitted_at": "2026-12-10T11:10:00Z",
+        "commit_id": "sha_head",
+    }]
+    bundle_with_human = make_bundle(author="dependabot[bot]", author_type="Bot", reviews=bot_rev + human_rev)
+    assert transform_pr(bundle_with_human)["review_passed"] is True
+
+
+def test_approval_on_older_commit_flagged_and_fails():
+    revs = [{
+        "user": {"login": "bob", "type": "User"},
+        "state": "APPROVED",
+        "submitted_at": "2026-12-10T11:00:00Z",
+        "commit_id": "sha_old_commit",
+    }]
+    res = evaluate_reviews(make_bundle(head_sha="sha_head")["pr"], revs)
+    assert res["approver_count"] == 0
+    assert res["approved_on_older_commit"] is True
+    assert res["review_passed"] is False
+
+
+def test_no_checks_configured_fails():
+    res = evaluate_checks(make_bundle()["pr"], check_runs=[], combined_status={"statuses": []})
+    assert res["no_checks_configured"] is True
+    assert res["total_checks"] == 0
+    assert res["checks_passed"] is False
+
+
+def test_skipped_passes_but_neutral_and_cancelled_fail():
+    runs = [
+        {"id": 1, "name": "ok-skip", "status": "completed", "conclusion": "skipped"},
+        {"id": 2, "name": "bad-neutral", "status": "completed", "conclusion": "neutral"},
+        {"id": 3, "name": "bad-cancel", "status": "completed", "conclusion": "cancelled"},
+        {"id": 4, "name": "still-running", "status": "in_progress", "conclusion": None},
+    ]
+    res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": []})
+    assert res["total_checks"] == 4
+    assert res["passed_checks"] == 1
+    assert res["failed_checks"] == 3
+    assert res["checks_passed"] is False
+
+
+def test_check_reruns_deduplicated_by_highest_id():
+    runs = [
+        {"id": 100, "name": "pytest", "status": "completed", "conclusion": "failure"},
+        {"id": 200, "name": "pytest", "status": "completed", "conclusion": "success"},
+    ]
+    res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": []})
+    assert res["had_check_reruns"] is True
+    assert res["total_checks"] == 1
+    assert res["passed_checks"] == 1
+    assert res["failed_checks"] == 0
+    assert res["checks_passed"] is True
+
+
+def test_combined_status_pending_or_failure_fails():
+    runs = [{"id": 1, "name": "pytest", "status": "completed", "conclusion": "success"}]
+    statuses = [{"context": "ha-bot", "state": "pending"}]
+    res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": statuses})
+    assert res["total_checks"] == 2
+    assert res["failed_checks"] == 1
+    assert res["checks_passed"] is False
+
+
+def test_deleted_user_none_does_not_crash():
+    bundle = make_bundle(author=None, merged_by=None, reviews=[{
+        "user": None,
+        "state": "APPROVED",
+        "submitted_at": "2026-12-10T11:00:00Z",
+        "commit_id": "sha_head",
+    }])
+    assert is_bot(None) is False
+    rec = transform_pr(bundle)
+    assert rec["author"] is None
+    assert rec["approver_count"] == 0

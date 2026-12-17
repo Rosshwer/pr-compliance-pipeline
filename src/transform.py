@@ -1,0 +1,240 @@
+"""Task 3 - Transform: apply compliance rules to raw PR JSON files."""
+
+# --- Built-in Python library imports ---
+import argparse               # Parses command-line flags like --raw-dir and --out
+import logging                # Writes timestamped status logs (INFO/WARNING/ERROR)
+from datetime import datetime # Converts timestamp strings into math-ready date/time objects
+from pathlib import Path      # Handles file paths cleanly across Windows, Mac, and Linux
+
+# --- Project helper imports (from src/utils.py) ---
+from src.utils import read_json, setup_logging, write_json
+
+# Create a logger instance tagged with this file's module name (__name__).
+# Shows which pipeline stage emitted each log message when run together in main.py.
+log = logging.getLogger(__name__)
+
+# Set of GitHub check-run conclusions treated as passing.
+# "skipped" passes because home-assistant/core skips ~14 unrelated integration jobs per PR.
+PASSING_CONCLUSIONS = {"success", "skipped"}
+
+
+def is_bot(user: dict | None) -> bool:
+    """Return True if a GitHub user object belongs to a bot account."""
+    # Guard against deleted/missing user accounts (None or empty dict {}).
+    # Returning False avoids a crash when trying to read keys from None.
+    if not user:
+        return False
+
+    # Safely grab the username; default to "" if missing/None so .endswith() cannot crash.
+    login = user.get("login") or ""
+
+    # GitHub marks bots via type="Bot" and/or a username ending in "[bot]".
+    return user.get("type") == "Bot" or login.endswith("[bot]")
+
+
+def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
+    """Apply your code-review rules to one PR's reviews list."""
+    # Safely extract reference fields from the PR dict.
+    # "(pr.get('user') or {})" guards against deleted accounts where the value is None.
+    author = (pr.get("user") or {}).get("login")
+    merged_by = (pr.get("merged_by") or {}).get("login")
+    head_sha = pr["head"]["sha"]   # 40-char ID of the final commit merged into the branch
+    merged_at = pr["merged_at"]    # ISO-8601 UTC cutoff time when the PR was merged
+
+    # STEP 1: Keep only reviews submitted at or before merge, then sort oldest -> newest.
+    # - `rev.get("submitted_at")` drops unsubmitted PENDING drafts (where submitted_at is None).
+    # - `<= merged_at` drops post-merge reviews so they cannot flip a pre-merge verdict.
+    pre_merge_reviews = [
+        rev for rev in reviews
+        if rev.get("submitted_at") and rev["submitted_at"] <= merged_at
+    ]
+    # Sort ascending by UTC timestamp string so newer reviews naturally overwrite older ones below.
+    pre_merge_reviews.sort(key=lambda rev: rev["submitted_at"])
+
+    # STEP 2: Track each eligible human reviewer's latest decisive review.
+    # Dictionary shape: { "reviewer_username": latest_decisive_review_dict }
+    valid_reviews = {}
+    for rev in pre_merge_reviews:
+        user = rev.get("user") or {}
+        reviewer = user.get("login")
+
+        # Skip missing accounts, bots (e.g. Copilot), and the PR author reviewing themselves.
+        if not reviewer or is_bot(user) or reviewer == author:
+            continue
+
+        # Only decisive verdicts update a reviewer's slot.
+        # Plain COMMENTED reviews are ignored so a follow-up comment doesn't erase an approval.
+        # DISMISSED overwrites an earlier verdict to clear it without adding an approval.
+        if rev.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            valid_reviews[reviewer] = rev
+
+    # STEP 3: Tally final states across distinct human reviewers.
+    approver_count = 0
+    has_unresolved_changes_requested = False
+    approved_on_older_commit = False
+
+    # Loop through only the final decisive review dict for each human reviewer.
+    for rev in valid_reviews.values():
+        if rev.get("state") == "APPROVED" and rev.get("commit_id") == head_sha:
+            # Valid approval on the exact final commit that was merged.
+            approver_count += 1
+        elif rev.get("state") == "APPROVED" and rev.get("commit_id") != head_sha:
+            # Reviewer approved an earlier commit, then more commits were pushed without re-approval.
+            approved_on_older_commit = True
+        elif rev.get("state") == "CHANGES_REQUESTED":
+            # Any unresolved CHANGES_REQUESTED acts as a blocker even if others approved.
+            has_unresolved_changes_requested = True
+
+    # Final review verdict: >= 1 valid approval on head_sha AND zero unresolved change requests.
+    review_passed = (approver_count >= 1) and (not has_unresolved_changes_requested)
+
+    # Diagnostic flag: True when the author merged their own PR with zero valid approvals.
+    self_merged_without_review = (merged_by == author) and (approver_count == 0)
+
+    return {
+        "review_passed": review_passed,
+        "approver_count": approver_count,
+        "has_unresolved_changes_requested": has_unresolved_changes_requested,
+        "approved_on_older_commit": approved_on_older_commit,
+        "self_merged_without_review": self_merged_without_review,
+    }
+
+
+def evaluate_checks(pr: dict, check_runs: list[dict], combined_status: dict) -> dict:
+    """Apply your automated-check rules to check_runs and combined_status.
+
+    Note: `pr` is kept in the signature to match evaluate_reviews() and allow
+    future PR-level rules (e.g., comparing check timestamps to merged_at).
+    """
+    # STEP 1: Deduplicate `check_runs` by job `name`, keeping the newest execution (highest `id`).
+    # Dictionary shape: { "check_name": winning_check_run_dict }
+    latest_runs = {}
+    had_check_reruns = False
+
+    for run in check_runs:
+        name = run.get("name")
+        if not name:
+            # Skip any malformed check-run entry missing a name.
+            continue
+
+        if name in latest_runs:
+            # Same job name seen more than once -> a check was re-run.
+            had_check_reruns = True
+            # Compare numeric `id` (not list order) because GitHub API order isn't guaranteed.
+            if run.get("id", 0) > latest_runs[name].get("id", 0):
+                latest_runs[name] = run
+        else:
+            # First time seeing this check name; record it.
+            latest_runs[name] = run
+
+    # Shared counters across BOTH check_runs (Step 2) and commit statuses (Step 3).
+    total_checks = 0
+    passed_checks = 0
+    failed_checks = 0
+
+    # STEP 2: Evaluate each deduplicated GitHub Actions check run.
+    for c in latest_runs.values():
+        total_checks += 1
+        # Must be finished ("completed") AND have a conclusion in {"success", "skipped"}.
+        # Everything else (failure, cancelled, timed_out, neutral, in_progress, etc.) fails.
+        if c.get("status") == "completed" and c.get("conclusion") in PASSING_CONCLUSIONS:
+            passed_checks += 1
+        else:
+            failed_checks += 1
+
+    # STEP 3: Evaluate legacy/external commit statuses (e.g., CodeRabbit, ha-bot).
+    # Defaults to [] if "statuses" is missing from combined_status.
+    for st in combined_status.get("statuses", []):
+        total_checks += 1
+        # Only state == "success" passes; pending, failure, or error all count as failing.
+        if st.get("state") == "success":
+            passed_checks += 1
+        else:
+            failed_checks += 1
+
+    # STEP 4: Final booleans calculated AFTER both check sources are tallied.
+    no_checks_configured = (total_checks == 0)
+    # Require at least 1 check to exist AND zero failures across all checks/statuses.
+    checks_passed = (total_checks > 0) and (failed_checks == 0)
+
+    return {
+        "checks_passed": checks_passed,
+        "total_checks": total_checks,
+        "passed_checks": passed_checks,
+        "failed_checks": failed_checks,
+        "had_check_reruns": had_check_reruns,
+        "no_checks_configured": no_checks_configured,
+    }
+
+
+def transform_pr(bundle: dict) -> dict:
+    """Transform one raw PR bundle into one flat compliance record."""
+    # Unpack the main PR dict and its author dict safely.
+    pr = bundle["pr"]
+    user = pr.get("user") or {}
+
+    # Convert UTC ISO strings ending in "Z" into timezone-aware datetime objects.
+    # Replacing "Z" with "+00:00" ensures compatibility with Python's fromisoformat().
+    created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+    merged = datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00"))
+
+    # Elapsed time between opening and merging, converted from seconds to hours (2 decimals).
+    time_to_merge_hours = round((merged - created).total_seconds() / 3600, 2)
+
+    # Start the flat output dictionary with core PR metadata.
+    record = {
+        "pr_number": pr["number"],
+        "title": pr["title"],
+        "author": user.get("login"),
+        "author_is_bot": is_bot(user),
+        "merged_by": (pr.get("merged_by") or {}).get("login"),
+        "created_at": pr["created_at"],
+        "merged_at": pr["merged_at"],
+        "time_to_merge_hours": time_to_merge_hours,
+        "head_sha": pr["head"]["sha"],
+        "html_url": pr["html_url"],
+    }
+
+    # Merge the review verdict fields and check verdict fields into this single flat record.
+    record.update(evaluate_reviews(pr, bundle.get("reviews", [])))
+    record.update(evaluate_checks(pr, bundle.get("check_runs", []), bundle.get("combined_status", {})))
+
+    # Overall compliance requires BOTH controls (code review AND automated checks) to pass.
+    record["compliant"] = record["review_passed"] and record["checks_passed"]
+    return record
+
+
+def run_transform(raw_dir: str = "data/raw/home-assistant__core/prs",
+                  out_path: str = "data/processed/pr_compliance.json") -> list[dict]:
+    """Read all raw PR files, transform them, and save processed records."""
+    # Find every saved pr_*.json file in raw_dir and sort them in predictable order.
+    pr_files = sorted(Path(raw_dir).glob("pr_*.json"))
+
+    # Load each JSON file, transform it into a flat compliance dict, and collect all results.
+    records = [transform_pr(read_json(path)) for path in pr_files]
+
+    # Atomically write the list of transformed records to the processed JSON output file.
+    write_json(out_path, records)
+
+    # Log a single summary line showing how many PRs were processed and where they were saved.
+    log.info("Transformed %d PRs -> %s", len(records), out_path)
+    return records
+
+
+def main():
+    """CLI entry point for `python -m src.transform`."""
+    # Configure optional command-line flags with defaults matching the project layout.
+    parser = argparse.ArgumentParser(description="Transform raw PR JSON into compliance records.")
+    parser.add_argument("--raw-dir", default="data/raw/home-assistant__core/prs")
+    parser.add_argument("--out", default="data/processed/pr_compliance.json")
+    args = parser.parse_args()
+
+    # Turn on formatted logging and run the offline transformation.
+    setup_logging()
+    run_transform(args.raw_dir, args.out)
+
+
+# Run main() only when executed directly (`python -m src.transform`),
+# NOT when imported by pytest or another module (like main.py).
+if __name__ == "__main__":
+    main()
