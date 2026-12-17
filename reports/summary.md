@@ -25,6 +25,16 @@
 * **Bot-authored PRs:** **5** PR(s) were opened by automation/bots (bots are excluded from counting as human reviewers).
 * **Check reliability:** **19** PR(s) required at least one CI check re-run; **0** PRs had zero checks configured.
 
+## Top 5 Authors with Non-Compliant Merges
+
+| Author | Non-Compliant PRs | Total Merged PRs | Non-Compliance Rate | Failure Breakdown |
+|---|---|---|---|---|
+| `darkrain-nl` | 2 | 4 | 50.0% | 0 review, 2 checks |
+| `renovate[bot]` | 1 | 5 | 20.0% | 0 review, 1 checks |
+| `timlaing` | 1 | 5 | 20.0% | 0 review, 1 checks |
+| `Bre77` | 1 | 2 | 50.0% | 1 review, 0 checks |
+| `natekspencer` | 1 | 1 | 100.0% | 0 review, 1 checks |
+
 ## Non-Compliant Pull Requests
 
 | PR | Author | Time to Merge (hrs) | Failure Reason | Title |
@@ -37,8 +47,21 @@
 | [#198085](https://github.com/home-assistant/core/pull/198085) | `darkrain-nl` | 0.42 | Checks: 8 failed | Bump sofar-modbus to 0.33.1 |
 | [#198086](https://github.com/home-assistant/core/pull/198086) | `darkrain-nl` | 0.05 | Checks: 1 failed | Revert the apt cache action update to v2.0.3 |
 
+## Data Quality
+
+* **Duplicate PR rows:** 0
+* **Missing `merged_at` timestamps:** 0
+* **PRs with zero checks configured:** 0
+* **Extract window (manifest):** 2026-12-12 to 2026-12-13
+* **PRs found / fetched / cached:** 55 found — 45 fetched this run, 10 skipped (already saved)
+* **Extract failures:** 0
+* **API calls (latest run):** 181 (counts only PRs fetched in the latest run, not cached PRs)
+* **Rate-limit waits (latest run):** 0
+* **Extract finished at:** `2026-12-13T13:47:39.650433+00:00`
+
 ## Methodology & Limitations
 
+* **Chart time buckets:** Used 6-hour UTC buckets (auto-selected because the dataset spans 1.5 days; switches to daily above 3 days and weekly above 21 days).
 * **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` are evaluated; bots, self-reviews, and plain comments cannot satisfy review approval.
 * **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.
 * **Conservative check scope:** GitHub branch-protection rules were inaccessible (HTTP 403) without admin access, so every reported check run and external commit status is evaluated rather than only required checks. A small number of check-only failures may therefore reflect non-blocking jobs.

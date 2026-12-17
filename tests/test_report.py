@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 
 from src.report import (
+    _choose_time_bucket,
     _failure_reason,
     _pct,
     build_compliance_chart,
@@ -199,3 +200,134 @@ def test_run_report_empty_input_raises(tmp_path):
 
     with pytest.raises(ValueError, match="No PR records found"):
         run_report(str(in_path), str(tmp_path / "out"), str(tmp_path / "reports"))
+
+
+def test_choose_time_bucket_switches_by_span():
+    ts_6h = pd.to_datetime(
+        pd.Series(["2026-12-12T00:00:00Z", "2026-12-13T12:00:00Z"]),
+        utc=True,
+        format="ISO8601",
+    )
+    res_6h = _choose_time_bucket(ts_6h)
+    assert res_6h["title"] == "Compliance Rate by 6-Hour Merge Window"
+    assert "6-hour UTC buckets" in res_6h["summary_note"]
+
+    # Boundary: exactly 3 days stays in 6-hour buckets.
+    ts_exact_3d = pd.to_datetime(
+        pd.Series(["2026-12-10T00:00:00Z", "2026-12-13T00:00:00Z"]),
+        utc=True,
+        format="ISO8601",
+    )
+    assert _choose_time_bucket(ts_exact_3d)["title"] == "Compliance Rate by 6-Hour Merge Window"
+
+    # Between 3 and 21 days -> daily.
+    ts_daily = pd.to_datetime(
+        pd.Series(["2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z"]),
+        utc=True,
+        format="ISO8601",
+    )
+    res_daily = _choose_time_bucket(ts_daily)
+    assert res_daily["title"] == "Compliance Rate by Day"
+    assert "daily UTC buckets" in res_daily["summary_note"]
+
+    # Over 21 days -> weekly Monday-aligned UTC buckets.
+    ts_weekly = pd.to_datetime(
+        pd.Series(["2026-10-08T14:00:00Z", "2026-11-15T18:00:00Z"]),
+        utc=True,
+        format="ISO8601",
+    )
+    res_weekly = _choose_time_bucket(ts_weekly)
+    assert res_weekly["title"] == "Compliance Rate by Week"
+    assert (res_weekly["buckets"].dt.day_of_week == 0).all()
+    assert res_weekly["buckets"].iloc[0] == pd.Timestamp("2026-10-05T00:00:00Z")
+
+
+def test_build_summary_markdown_top_five_authors():
+    records = [
+        _make_record(pr_number=1, author="top_author", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=2, author="top_author", compliant=False, review_passed=False, approver_count=0),
+        _make_record(pr_number=3, author="top_author", compliant=True),
+        _make_record(pr_number=4, author="busy_one", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=5, author="busy_one", compliant=True),
+        _make_record(pr_number=6, author="busy_one", compliant=True),
+        _make_record(pr_number=7, author="alpha", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=8, author="beta", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=9, author="gamma", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=10, author="zeta", compliant=False, checks_passed=False, failed_checks=1),
+    ]
+
+    md = build_summary_markdown(pd.DataFrame(records))
+
+    assert "## Top 5 Authors with Non-Compliant Merges" in md
+    assert "| `top_author` | 2 | 3 | 66.7% | 1 review, 1 checks |" in md
+    assert "| `busy_one` | 1 | 3 | 33.3% | 0 review, 1 checks |" in md
+    assert "| `alpha` | 1 | 1 | 100.0% | 0 review, 1 checks |" in md
+    assert "| `beta` | 1 | 1 | 100.0% | 0 review, 1 checks |" in md
+    assert "| `gamma` | 1 | 1 | 100.0% | 0 review, 1 checks |" in md
+
+    top5_section = (
+        md.split("## Top 5 Authors with Non-Compliant Merges")[1]
+        .split("## Non-Compliant Pull Requests")[0]
+    )
+    assert "`zeta`" not in top5_section
+    assert "`zeta`" in md
+
+
+def test_build_summary_markdown_manifest_fallback_and_no_failed_authors():
+    df = pd.DataFrame([_make_record(pr_number=1)])
+    md = build_summary_markdown(df)
+    assert "No authors had non-compliant merges in this window." in md
+    assert "**Extract manifest:** Not provided or not found" in md
+
+
+def test_run_report_with_manifest_and_missing_manifest(tmp_path):
+    in_path = tmp_path / "pr_compliance.json"
+    manifest_path = tmp_path / "manifest.json"
+
+    write_json(in_path, [
+        _make_record(pr_number=1, merged_at="2026-12-01T02:00:00Z"),
+        _make_record(
+            pr_number=2,
+            merged_at="2026-12-10T02:00:00Z",
+            compliant=False,
+            checks_passed=False,
+            failed_checks=1,
+        ),
+    ])
+    write_json(manifest_path, {
+        "repo": "org/example-repo",
+        "start": "2026-12-01",
+        "end": "2026-12-10",
+        "prs_found": 20,
+        "prs_fetched_this_run": 15,
+        "prs_skipped_already_saved": 5,
+        "failures": [{"pr": 99, "error": "timeout"}],
+        "api_calls_this_run": 60,
+        "rate_limit_waits": 1,
+        "finished_at": "2026-12-10T12:00:00+00:00",
+    })
+
+    # Manifest exists -> includes repo name and extract quality stats.
+    res = run_report(
+        str(in_path),
+        str(tmp_path / "proc1"),
+        str(tmp_path / "rep1"),
+        manifest_path=str(manifest_path),
+    )
+    summary = (tmp_path / "rep1" / "summary.md").read_text(encoding="utf-8")
+    assert "**Repository:** `org/example-repo`" in summary
+    assert "**Extract failures:** 1" in summary
+    assert "**API calls (latest run):** 60" in summary
+    assert "**Rate-limit waits (latest run):** 1" in summary
+    assert "daily UTC buckets" in summary
+    assert res["total_prs"] == 2
+
+    # Missing manifest path -> warns and falls back cleanly without crashing.
+    run_report(
+        str(in_path),
+        str(tmp_path / "proc2"),
+        str(tmp_path / "rep2"),
+        manifest_path=str(tmp_path / "missing.json"),
+    )
+    summary_missing = (tmp_path / "rep2" / "summary.md").read_text(encoding="utf-8")
+    assert "**Extract manifest:** Not provided or not found" in summary_missing
