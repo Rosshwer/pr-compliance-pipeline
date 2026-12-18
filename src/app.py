@@ -1,0 +1,624 @@
+"""Task 5 - Interactive Streamlit PR compliance dashboard."""
+
+from datetime import date
+from pathlib import Path
+import sys
+
+# Ensure `from src.*` imports work whether launched via `streamlit run src/app.py`
+# or `python -m streamlit run src/app.py`.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from src.report import _choose_time_bucket, _failure_reason, _pct
+from src.utils import read_json
+
+DEFAULT_PARQUET_PATH = Path("data/processed/pr_compliance.parquet")
+DEFAULT_JSON_FALLBACK_PATH = Path("data/processed/pr_compliance.json")
+DEFAULT_MANIFEST_PATH = Path("data/raw/home-assistant__core/manifest.json")
+
+PASS_COLOR = "#2e8b57"
+FAIL_COLOR = "#c94c4c"
+STATUS_OPTIONS = ["All", "Compliant", "Non-compliant", "Failed Review", "Failed Checks"]
+
+
+def load_compliance_data(
+    parquet_path: Path = DEFAULT_PARQUET_PATH,
+    json_fallback_path: Path | None = DEFAULT_JSON_FALLBACK_PATH,
+) -> pd.DataFrame:
+    """Load processed PR compliance records from Parquet, falling back to JSON."""
+    if parquet_path.exists():
+        return pd.read_parquet(parquet_path)
+    if json_fallback_path is not None and json_fallback_path.exists():
+        return pd.DataFrame(read_json(json_fallback_path))
+    raise FileNotFoundError(
+        f"No processed PR compliance dataset found at '{parquet_path}'"
+        + (f" or '{json_fallback_path}'" if json_fallback_path else "")
+        + ". Run extract, transform, and report first."
+    )
+
+
+def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> dict | None:
+    """Return parsed extract manifest JSON if present, otherwise None."""
+    if manifest_path.exists():
+        return read_json(manifest_path)
+    return None
+
+
+def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Add parsed UTC timestamps and plain-English failure reasons without mutating input."""
+    out = df.copy()
+    if out.empty:
+        out["merged_dt"] = pd.Series(dtype="datetime64[ns, UTC]")
+        out["failure_reason"] = pd.Series(dtype="object")
+        return out
+
+    out["merged_dt"] = pd.to_datetime(out["merged_at"], utc=True, format="ISO8601")
+    out["failure_reason"] = [
+        "" if bool(row["compliant"]) else _failure_reason(row)
+        for _, row in out.iterrows()
+    ]
+    return out
+
+
+def filter_prs(
+    df: pd.DataFrame,
+    date_range: tuple[date, date] | None = None,
+    status: str = "All",
+    include_bots: bool = True,
+    authors: list[str] | None = None,
+    search_query: str = "",
+) -> pd.DataFrame:
+    """Apply sidebar filters to the compliance DataFrame."""
+    if df.empty:
+        return df.copy()
+
+    filtered = df.copy()
+    if "merged_dt" not in filtered.columns or "failure_reason" not in filtered.columns:
+        filtered = prepare_dataframe(filtered)
+
+    if date_range is not None:
+        start_date, end_date = date_range
+        merged_dates = filtered["merged_dt"].dt.date
+        filtered = filtered[(merged_dates >= start_date) & (merged_dates <= end_date)]
+
+    if status == "Compliant":
+        filtered = filtered[filtered["compliant"].astype(bool)]
+    elif status == "Non-compliant":
+        filtered = filtered[~filtered["compliant"].astype(bool)]
+    elif status == "Failed Review":
+        filtered = filtered[~filtered["review_passed"].astype(bool)]
+    elif status == "Failed Checks":
+        filtered = filtered[~filtered["checks_passed"].astype(bool)]
+
+    if not include_bots:
+        filtered = filtered[~filtered["author_is_bot"].astype(bool)]
+
+    if authors:
+        filtered = filtered[filtered["author"].isin(authors)]
+
+    query = search_query.strip().lower()
+    if query:
+        haystack = (
+            filtered["pr_number"].astype(str)
+            + " "
+            + filtered["title"].fillna("").astype(str)
+            + " "
+            + filtered["author"].fillna("").astype(str)
+            + " "
+            + filtered["failure_reason"].fillna("").astype(str)
+        ).str.lower()
+        filtered = filtered[haystack.str.contains(query, regex=False)]
+
+    return filtered
+
+
+def compute_kpis(df: pd.DataFrame) -> dict:
+    """Compute headline compliance and risk-signal metrics safely (including empty slices)."""
+    total = len(df)
+    if total == 0:
+        return {
+            "total_prs": 0,
+            "compliant_prs": 0,
+            "non_compliant_prs": 0,
+            "compliance_rate": 0.0,
+            "review_passed": 0,
+            "review_rate": 0.0,
+            "checks_passed": 0,
+            "checks_rate": 0.0,
+            "both_failed": 0,
+            "median_hours": 0.0,
+            "mean_hours": 0.0,
+            "unresolved_cr": 0,
+            "older_commit": 0,
+            "self_merged": 0,
+            "bot_prs": 0,
+            "reruns": 0,
+            "no_checks": 0,
+        }
+
+    comp_mask = df["compliant"].astype(bool)
+    rev_mask = df["review_passed"].astype(bool)
+    chk_mask = df["checks_passed"].astype(bool)
+
+    compliant = int(comp_mask.sum())
+    review_pass = int(rev_mask.sum())
+    checks_pass = int(chk_mask.sum())
+
+    return {
+        "total_prs": total,
+        "compliant_prs": compliant,
+        "non_compliant_prs": total - compliant,
+        "compliance_rate": _pct(compliant, total),
+        "review_passed": review_pass,
+        "review_rate": _pct(review_pass, total),
+        "checks_passed": checks_pass,
+        "checks_rate": _pct(checks_pass, total),
+        "both_failed": int((~rev_mask & ~chk_mask).sum()),
+        "median_hours": round(float(df["time_to_merge_hours"].median()), 2),
+        "mean_hours": round(float(df["time_to_merge_hours"].mean()), 2),
+        "unresolved_cr": int(df["has_unresolved_changes_requested"].astype(bool).sum()),
+        "older_commit": int(df["approved_on_older_commit"].astype(bool).sum()),
+        "self_merged": int(df["self_merged_without_review"].astype(bool).sum()),
+        "bot_prs": int(df["author_is_bot"].astype(bool).sum()),
+        "reruns": int(df["had_check_reruns"].astype(bool).sum()),
+        "no_checks": int(df["no_checks_configured"].astype(bool).sum()),
+    }
+
+
+def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], dict]:
+    """Build long-format stacked bar data using Task 4's auto-selected UTC buckets."""
+    merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601")
+    bucket_info = _choose_time_bucket(merged_ts)
+    # Altair renders `\n` poorly in categorical tick labels, so format on one line.
+    label_fmt = bucket_info["label_fmt"].replace("\n", " ")
+
+    bucket_df = pd.DataFrame({
+        "bucket": bucket_info["buckets"],
+        "compliant": df["compliant"].astype(bool),
+    })
+    grouped = (
+        bucket_df.groupby("bucket")["compliant"]
+        .agg(total="count", compliant="sum")
+        .sort_index()
+    )
+    grouped["non_compliant"] = grouped["total"] - grouped["compliant"]
+
+    ordered_labels = [ts.strftime(label_fmt) for ts in grouped.index]
+    rows = []
+    for (_, row), label in zip(grouped.iterrows(), ordered_labels):
+        tot = int(row["total"])
+        comp = int(row["compliant"])
+        non_comp = int(row["non_compliant"])
+        rate = _pct(comp, tot)
+        rows.append({
+            "window": label,
+            "status": "Compliant",
+            "count": comp,
+            "stack_order": 0,
+            "bucket_total": tot,
+            "compliance_pct": rate,
+        })
+        rows.append({
+            "window": label,
+            "status": "Non-compliant",
+            "count": non_comp,
+            "stack_order": 1,
+            "bucket_total": tot,
+            "compliance_pct": rate,
+        })
+
+    return pd.DataFrame(rows), ordered_labels, bucket_info
+
+
+def build_control_breakdown_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Build long-format stacked bar data for Overall, Code Review, and Automated Checks."""
+    total = len(df)
+    specs = [
+        ("Overall Compliant", int(df["compliant"].astype(bool).sum())),
+        ("Code Review", int(df["review_passed"].astype(bool).sum())),
+        ("Automated Checks", int(df["checks_passed"].astype(bool).sum())),
+    ]
+    rows = []
+    for control, passed in specs:
+        rate = _pct(passed, total)
+        rows.append({
+            "control": control,
+            "status": "Passed",
+            "count": passed,
+            "stack_order": 0,
+            "total": total,
+            "pass_rate": rate,
+        })
+        rows.append({
+            "control": control,
+            "status": "Failed",
+            "count": total - passed,
+            "stack_order": 1,
+            "total": total,
+            "pass_rate": rate,
+        })
+    return pd.DataFrame(rows)
+
+
+def build_top_authors_table(df: pd.DataFrame, limit: int | None = 10) -> pd.DataFrame:
+    """Rank authors with non-compliant PRs (matching Task 4's tie-break ordering)."""
+    cols = [
+        "Author",
+        "Non-Compliant PRs",
+        "Total Merged PRs",
+        "Non-Compliance Rate (%)",
+        "Review Failures",
+        "Check Failures",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+
+    failed_df = df[~df["compliant"].astype(bool)]
+    if failed_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    total_by_author = df.groupby("author", dropna=False)["pr_number"].count()
+    rows = []
+    for author, grp in failed_df.groupby("author", dropna=False):
+        non_comp = len(grp)
+        tot_author = int(total_by_author[author])
+        rows.append((
+            str(author),
+            non_comp,
+            tot_author,
+            _pct(non_comp, tot_author),
+            int((~grp["review_passed"].astype(bool)).sum()),
+            int((~grp["checks_passed"].astype(bool)).sum()),
+        ))
+
+    rows.sort(key=lambda r: (-r[1], -r[2], r[0]))
+    if limit is not None:
+        rows = rows[:limit]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def build_pr_display_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a clean, newest-first table formatted for Streamlit display and CSV download."""
+    cols = [
+        "PR",
+        "Status",
+        "Author",
+        "Bot",
+        "Merged At (UTC)",
+        "Time to Merge (hrs)",
+        "Failure Reason",
+        "Title",
+        "pr_number",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+
+    work = df.copy()
+    if "merged_dt" not in work.columns or "failure_reason" not in work.columns:
+        work = prepare_dataframe(work)
+    work = work.sort_values("merged_dt", ascending=False)
+
+    return pd.DataFrame({
+        "PR": work["html_url"].astype(str),
+        "Status": work["compliant"].astype(bool).map({True: "Compliant", False: "Non-compliant"}),
+        "Author": work["author"].astype(str),
+        "Bot": work["author_is_bot"].astype(bool),
+        "Merged At (UTC)": work["merged_dt"].dt.strftime("%Y-%m-%d %H:%M"),
+        "Time to Merge (hrs)": work["time_to_merge_hours"].astype(float).round(2),
+        "Failure Reason": work["failure_reason"].astype(str),
+        "Title": work["title"].astype(str),
+        "pr_number": work["pr_number"].astype(int),
+    })
+
+
+def _make_time_chart(bucket_long_df: pd.DataFrame, ordered_labels: list[str], bucket_info: dict) -> alt.Chart:
+    """Create the interactive stacked compliance-over-time Altair bar chart."""
+    angle = -30 if len(ordered_labels) > 8 else 0
+    return (
+        alt.Chart(bucket_long_df)
+        .mark_bar()
+        .encode(
+            x=alt.X(
+                "window:N",
+                sort=ordered_labels,
+                title=bucket_info["xlabel"],
+                axis=alt.Axis(labelAngle=angle),
+            ),
+            y=alt.Y("count:Q", title="Merged PRs"),
+            color=alt.Color(
+                "status:N",
+                scale=alt.Scale(
+                    domain=["Compliant", "Non-compliant"],
+                    range=[PASS_COLOR, FAIL_COLOR],
+                ),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            order=alt.Order("stack_order:Q"),
+            tooltip=[
+                alt.Tooltip("window:N", title="Window (UTC)"),
+                alt.Tooltip("status:N", title="Status"),
+                alt.Tooltip("count:Q", title="PRs"),
+                alt.Tooltip("bucket_total:Q", title="Window Total"),
+                alt.Tooltip("compliance_pct:Q", title="Compliance %", format=".1f"),
+            ],
+        )
+        .properties(title=bucket_info["title"], height=340)
+    )
+
+
+def _make_control_chart(control_df: pd.DataFrame) -> alt.Chart:
+    """Create the interactive Overall vs Code Review vs Automated Checks bar chart."""
+    return (
+        alt.Chart(control_df)
+        .mark_bar()
+        .encode(
+            x=alt.X(
+                "control:N",
+                sort=["Overall Compliant", "Code Review", "Automated Checks"],
+                title=None,
+                axis=alt.Axis(labelAngle=0),
+            ),
+            y=alt.Y("count:Q", title="Merged PRs"),
+            color=alt.Color(
+                "status:N",
+                scale=alt.Scale(
+                    domain=["Passed", "Failed"],
+                    range=[PASS_COLOR, FAIL_COLOR],
+                ),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            order=alt.Order("stack_order:Q"),
+            tooltip=[
+                alt.Tooltip("control:N", title="Control"),
+                alt.Tooltip("status:N", title="Status"),
+                alt.Tooltip("count:Q", title="PRs"),
+                alt.Tooltip("total:Q", title="Total PRs"),
+                alt.Tooltip("pass_rate:Q", title="Pass Rate %", format=".1f"),
+            ],
+        )
+        .properties(title="Control Pass vs Fail Breakdown", height=340)
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _cached_load_prepared(parquet_path_str: str, json_fallback_str: str) -> pd.DataFrame:
+    raw_df = load_compliance_data(Path(parquet_path_str), Path(json_fallback_str))
+    return prepare_dataframe(raw_df)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_load_manifest(manifest_path_str: str) -> dict | None:
+    return load_manifest(Path(manifest_path_str))
+
+
+def main() -> None:
+    """Render the Streamlit PR Compliance Dashboard."""
+    st.set_page_config(
+        page_title="PR Compliance Audit Dashboard",
+        page_icon="✅",
+        layout="wide",
+    )
+
+    try:
+        df = _cached_load_prepared(str(DEFAULT_PARQUET_PATH), str(DEFAULT_JSON_FALLBACK_PATH))
+    except FileNotFoundError as exc:
+        st.error(str(exc))
+        st.info(
+            "Run the pipeline first:\n\n"
+            "```powershell\n"
+            "python -m src.extract --repo home-assistant/core --start 2026-12-12 --end 2026-12-13\n"
+            "python -m src.transform\n"
+            "python -m src.report\n"
+            "```"
+        )
+        st.stop()
+
+    manifest = _cached_load_manifest(str(DEFAULT_MANIFEST_PATH))
+    repo_name = (manifest or {}).get("repo") or "home-assistant/core"
+
+    if df.empty:
+        st.warning("The compliance dataset is empty.")
+        st.stop()
+
+    # --- Sidebar filters ---
+    st.sidebar.header("Filters")
+    min_date = df["merged_dt"].min().date()
+    max_date = df["merged_dt"].max().date()
+    picked_dates = st.sidebar.date_input(
+        "Merge date range (UTC)",
+        value=(min_date, max_date),
+        min_value=min_date,
+        max_value=max_date,
+    )
+    if isinstance(picked_dates, tuple):
+        if len(picked_dates) == 2:
+            date_range = (picked_dates[0], picked_dates[1])
+        elif len(picked_dates) == 1:
+            date_range = (picked_dates[0], picked_dates[0])
+        else:
+            date_range = (min_date, max_date)
+    else:
+        date_range = (picked_dates, picked_dates)
+
+    status_filter = st.sidebar.selectbox("Compliance status", STATUS_OPTIONS, index=0)
+    include_bots = st.sidebar.checkbox("Include bot-authored PRs", value=True)
+    all_authors = sorted(df["author"].dropna().astype(str).unique().tolist())
+    selected_authors = st.sidebar.multiselect("Filter by author", options=all_authors)
+    search_query = st.sidebar.text_input(
+        "Search PR #, title, author, or reason",
+        placeholder="e.g. 198085, renovate, older commit",
+    )
+
+    filtered_df = filter_prs(
+        df,
+        date_range=date_range,
+        status=status_filter,
+        include_bots=include_bots,
+        authors=selected_authors,
+        search_query=search_query,
+    )
+
+    st.sidebar.divider()
+    st.sidebar.caption(f"Showing **{len(filtered_df)}** of **{len(df)}** merged PRs")
+
+    # --- Header ---
+    span_start = df["merged_dt"].min().strftime("%Y-%m-%d %H:%M UTC")
+    span_end = df["merged_dt"].max().strftime("%Y-%m-%d %H:%M UTC")
+    st.title("PR Compliance Audit Dashboard")
+    st.caption(f"Repository: `{repo_name}`  |  Full window: {span_start} to {span_end} ({len(df)} merged PRs)")
+
+    if filtered_df.empty:
+        st.info("No merged PRs match the current filters. Try widening the date range or clearing filters.")
+        st.stop()
+
+    kpis = compute_kpis(filtered_df)
+
+    # --- Headline KPIs ---
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Merged PRs", kpis["total_prs"])
+    c2.metric(
+        "Overall Compliance",
+        f"{kpis['compliance_rate']:.1f}%",
+        f"{kpis['compliant_prs']} / {kpis['total_prs']} passed",
+        delta_color="off",
+        delta_arrow="off",
+    )
+    c3.metric(
+        "Code Review Passed",
+        f"{kpis['review_rate']:.1f}%",
+        f"{kpis['review_passed']} / {kpis['total_prs']} passed",
+        delta_color="off",
+        delta_arrow="off",
+    )
+    c4.metric(
+        "Automated Checks Passed",
+        f"{kpis['checks_rate']:.1f}%",
+        f"{kpis['checks_passed']} / {kpis['total_prs']} passed",
+        delta_color="off",
+        delta_arrow="off",
+    )
+    c5.metric(
+        "Median Time to Merge",
+        f"{kpis['median_hours']} hrs",
+        f"Avg: {kpis['mean_hours']} hrs",
+        delta_color="off",
+        delta_arrow="off",
+    )
+
+    st.divider()
+
+    # --- Charts ---
+    time_long_df, ordered_labels, bucket_info = build_time_bucket_table(filtered_df)
+    control_df = build_control_breakdown_table(filtered_df)
+
+    chart_col1, chart_col2 = st.columns(2)
+    with chart_col1:
+        st.altair_chart(
+            _make_time_chart(time_long_df, ordered_labels, bucket_info),
+            width="stretch",
+        )
+    with chart_col2:
+        st.altair_chart(_make_control_chart(control_df), width="stretch")
+
+    st.caption(f"Chart time buckets: {bucket_info['summary_note']}.")
+
+    # --- Risk Signals ---
+    st.subheader("Key Risk Signals")
+    r1, r2, r3, r4, r5 = st.columns(5)
+    r1.metric("Stale Approvals", kpis["older_commit"])
+    r2.metric("Unresolved CRs", kpis["unresolved_cr"])
+    r3.metric("Self-Merged (No Review)", kpis["self_merged"])
+    r4.metric("Bot-Authored PRs", kpis["bot_prs"])
+    r5.metric("PRs w/ Check Re-runs", kpis["reruns"])
+
+    st.divider()
+
+    # --- Top Authors ---
+    st.subheader("Top Authors with Non-Compliant Merges")
+    top_authors_df = build_top_authors_table(filtered_df, limit=10)
+    if top_authors_df.empty:
+        st.success("No authors have non-compliant merges in the current filter selection.")
+    else:
+        st.dataframe(
+            top_authors_df,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Non-Compliance Rate (%)": st.column_config.NumberColumn(format="%.1f%%"),
+            },
+        )
+        st.caption("Sorted by non-compliant PR count (desc), then total merged PRs (desc), then author name (asc).")
+
+    st.divider()
+
+    # --- Pull Requests Table ---
+    header_col, btn_col = st.columns([4, 1])
+    with header_col:
+        st.subheader(f"Pull Requests ({len(filtered_df)})")
+
+    display_df = build_pr_display_table(filtered_df)
+    export_df = display_df.drop(columns=["pr_number"]).rename(columns={"PR": "PR URL"})
+    with btn_col:
+        st.download_button(
+            label="Download CSV",
+            data=export_df.to_csv(index=False).encode("utf-8"),
+            file_name="pr_compliance_filtered.csv",
+            mime="text/csv",
+        )
+
+    st.dataframe(
+        display_df.drop(columns=["pr_number"]),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "PR": st.column_config.LinkColumn(
+                "PR #",
+                display_text=r"pull/(\d+)$",
+                width="small",
+            ),
+            "Bot": st.column_config.CheckboxColumn("Bot", width=55),
+            "Failure Reason": st.column_config.TextColumn("Failure Reason", width=260),
+            "Title": st.column_config.TextColumn("Title", width="large"),
+            "Time to Merge (hrs)": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+
+    # --- Data Quality & Methodology ---
+    with st.expander("Data Quality & Methodology"):
+        dup_prs = int(df["pr_number"].duplicated().sum())
+        missing_merged = int(df["merged_dt"].isna().sum())
+        zero_checks = int(df["no_checks_configured"].astype(bool).sum())
+        st.markdown(
+            f"* **Duplicate PR rows (full dataset):** {dup_prs}\n"
+            f"* **Missing `merged_at` timestamps:** {missing_merged}\n"
+            f"* **PRs with zero checks configured:** {zero_checks}\n"
+            f"* **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` count; bots, self-reviews, and plain comments cannot satisfy review approval.\n"
+            f"* **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.\n"
+            f"* **Conservative check scope:** Branch-protection rules were inaccessible (HTTP 403) without admin access, so all reported check runs and external commit statuses are evaluated rather than only required checks."
+        )
+        if manifest:
+            failures_count = len(manifest.get("failures") or [])
+            st.markdown(
+                f"* **Extract window (manifest):** {manifest.get('start', 'n/a')} to {manifest.get('end', 'n/a')}\n"
+                f"* **PRs found / fetched / cached:** {manifest.get('prs_found', 'n/a')} found — "
+                f"{manifest.get('prs_fetched_this_run', 'n/a')} fetched this run, "
+                f"{manifest.get('prs_skipped_already_saved', 'n/a')} skipped (already saved)\n"
+                f"* **Extract failures:** {failures_count}\n"
+                f"* **API calls (latest run):** {manifest.get('api_calls_this_run', 'n/a')} "
+                "(counts only PRs fetched in the latest run, not cached PRs)\n"
+                f"* **Rate-limit waits (latest run):** {manifest.get('rate_limit_waits', 'n/a')}\n"
+                f"* **Extract finished at:** `{manifest.get('finished_at', 'n/a')}`"
+            )
+        else:
+            st.markdown(
+                "* **Extract manifest:** Not found (API call, failure, and rate-limit stats omitted)."
+            )
+
+
+if __name__ == "__main__":
+    main()
