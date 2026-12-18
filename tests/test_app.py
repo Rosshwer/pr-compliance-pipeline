@@ -1,0 +1,214 @@
+"""Unit tests for Task 5 - src/app.py helper functions."""
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from src.app import (
+    build_control_breakdown_table,
+    build_pr_display_table,
+    build_time_bucket_table,
+    build_top_authors_table,
+    compute_kpis,
+    filter_prs,
+    load_compliance_data,
+    load_manifest,
+    prepare_dataframe,
+)
+from src.utils import write_json
+
+
+def _make_record(**overrides) -> dict:
+    """Build a valid compliant PR compliance record with optional overrides."""
+    base = {
+        "pr_number": 100,
+        "title": "Sample PR title",
+        "author": "alice",
+        "author_is_bot": False,
+        "merged_by": "bob",
+        "created_at": "2026-12-12T00:00:00Z",
+        "merged_at": "2026-12-12T06:00:00Z",
+        "time_to_merge_hours": 6.0,
+        "head_sha": "abc123",
+        "html_url": "https://github.com/home-assistant/core/pull/100",
+        "review_passed": True,
+        "approver_count": 1,
+        "has_unresolved_changes_requested": False,
+        "approved_on_older_commit": False,
+        "self_merged_without_review": False,
+        "checks_passed": True,
+        "total_checks": 5,
+        "passed_checks": 5,
+        "failed_checks": 0,
+        "had_check_reruns": False,
+        "no_checks_configured": False,
+        "compliant": True,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_load_compliance_data_prefers_parquet_and_falls_back_to_json(tmp_path):
+    parquet_path = tmp_path / "pr_compliance.parquet"
+    json_path = tmp_path / "pr_compliance.json"
+
+    write_json(json_path, [_make_record(pr_number=2)])
+    # Fallback when parquet does not exist
+    df_json = load_compliance_data(parquet_path, json_path)
+    assert list(df_json["pr_number"]) == [2]
+
+    # Prefer parquet when both exist
+    pd.DataFrame([_make_record(pr_number=1)]).to_parquet(parquet_path, index=False)
+    df_pq = load_compliance_data(parquet_path, json_path)
+    assert list(df_pq["pr_number"]) == [1]
+
+
+def test_load_compliance_data_missing_raises(tmp_path):
+    with pytest.raises(FileNotFoundError, match="No processed PR compliance dataset found"):
+        load_compliance_data(tmp_path / "missing.parquet", tmp_path / "missing.json")
+
+
+def test_load_manifest_present_and_missing(tmp_path):
+    mp = tmp_path / "manifest.json"
+    assert load_manifest(mp) is None
+
+    write_json(mp, {"repo": "org/demo", "prs_found": 5})
+    assert load_manifest(mp) == {"repo": "org/demo", "prs_found": 5}
+
+
+def test_filter_prs_date_status_bots_authors_and_search():
+    df = prepare_dataframe(pd.DataFrame([
+        _make_record(
+            pr_number=1,
+            author="Bre77",
+            merged_at="2026-12-12T13:00:00Z",
+            review_passed=False,
+            approved_on_older_commit=True,
+            compliant=False,
+            title="Fix Teslemetry token",
+        ),
+        _make_record(
+            pr_number=2,
+            author="renovate[bot]",
+            author_is_bot=True,
+            merged_at="2026-12-13T07:00:00Z",
+            checks_passed=False,
+            failed_checks=1,
+            compliant=False,
+            title="Update types-pexpect",
+        ),
+        _make_record(
+            pr_number=3,
+            author="darkrain-nl",
+            merged_at="2026-12-13T09:00:00Z",
+            compliant=True,
+            title="Clean change",
+        ),
+    ]))
+
+    assert len(filter_prs(df, date_range=(date(2026, 12, 13), date(2026, 12, 13)))) == 2
+    assert list(filter_prs(df, status="Compliant")["pr_number"]) == [3]
+    assert list(filter_prs(df, status="Non-compliant")["pr_number"]) == [1, 2]
+    assert list(filter_prs(df, status="Failed Review")["pr_number"]) == [1]
+    assert list(filter_prs(df, status="Failed Checks")["pr_number"]) == [2]
+    assert list(filter_prs(df, include_bots=False)["pr_number"]) == [1, 3]
+    assert list(filter_prs(df, authors=["darkrain-nl"])["pr_number"]) == [3]
+    assert list(filter_prs(df, search_query="older commit")["pr_number"]) == [1]
+    assert list(filter_prs(df, search_query="2")["pr_number"]) == [2]
+    assert filter_prs(df, search_query="no-match").empty
+
+
+def test_compute_kpis_populated_and_empty():
+    df = pd.DataFrame([
+        _make_record(pr_number=1, time_to_merge_hours=2.0),
+        _make_record(
+            pr_number=2,
+            time_to_merge_hours=10.0,
+            review_passed=False,
+            approved_on_older_commit=True,
+            checks_passed=False,
+            failed_checks=2,
+            had_check_reruns=True,
+            compliant=False,
+        ),
+    ])
+
+    kpis = compute_kpis(df)
+    assert kpis["total_prs"] == 2
+    assert kpis["compliant_prs"] == 1
+    assert kpis["compliance_rate"] == 50.0
+    assert kpis["both_failed"] == 1
+    assert kpis["older_commit"] == 1
+    assert kpis["reruns"] == 1
+    assert kpis["median_hours"] == 6.0
+
+    empty_kpis = compute_kpis(df.iloc[0:0])
+    assert empty_kpis["total_prs"] == 0
+    assert empty_kpis["compliance_rate"] == 0.0
+    assert empty_kpis["median_hours"] == 0.0
+
+
+def test_build_time_bucket_table_utc_order_and_modes():
+    df_short = pd.DataFrame([
+        _make_record(pr_number=1, merged_at="2026-12-12T13:00:00Z", compliant=True),
+        _make_record(pr_number=2, merged_at="2026-12-13T07:00:00Z", compliant=False, checks_passed=False, failed_checks=1),
+    ])
+    long_df, ordered_labels, info = build_time_bucket_table(df_short)
+    assert ordered_labels == ["Dec 12 12:00", "Dec 13 06:00"]
+    assert all("\n" not in lbl for lbl in ordered_labels)
+    assert "6-hour UTC buckets" in info["summary_note"]
+    assert len(long_df) == 4  # 2 buckets * 2 statuses
+
+    df_daily = pd.DataFrame([
+        _make_record(pr_number=1, merged_at="2026-12-01T01:00:00Z"),
+        _make_record(pr_number=2, merged_at="2026-12-10T01:00:00Z"),
+    ])
+    _, daily_labels, daily_info = build_time_bucket_table(df_daily)
+    assert daily_labels == ["Dec 01", "Dec 10"]
+    assert "daily UTC buckets" in daily_info["summary_note"]
+
+
+def test_build_control_breakdown_and_top_authors():
+    df = pd.DataFrame([
+        _make_record(pr_number=1, author="alice", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=2, author="alice", compliant=False, review_passed=False, approver_count=0),
+        _make_record(pr_number=3, author="alice", compliant=True),
+        _make_record(pr_number=4, author="bob", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=5, author="bob", compliant=True),
+    ])
+
+    ctrl = build_control_breakdown_table(df)
+    assert len(ctrl) == 6
+    overall_pass = ctrl[(ctrl["control"] == "Overall Compliant") & (ctrl["status"] == "Passed")].iloc[0]
+    assert int(overall_pass["count"]) == 2
+    assert float(overall_pass["pass_rate"]) == 40.0
+
+    top = build_top_authors_table(df, limit=5)
+    assert list(top["Author"]) == ["alice", "bob"]
+    assert int(top.iloc[0]["Non-Compliant PRs"]) == 2
+    assert int(top.iloc[0]["Total Merged PRs"]) == 3
+    assert float(top.iloc[0]["Non-Compliance Rate (%)"]) == 66.7
+    assert int(top.iloc[0]["Review Failures"]) == 1
+    assert int(top.iloc[0]["Check Failures"]) == 1
+
+
+def test_build_pr_display_table_sorting_and_empty():
+    df = pd.DataFrame([
+        _make_record(pr_number=10, merged_at="2026-12-12T02:00:00Z", compliant=True),
+        _make_record(
+            pr_number=20,
+            merged_at="2026-12-13T08:00:00Z",
+            compliant=False,
+            checks_passed=False,
+            failed_checks=3,
+        ),
+    ])
+
+    disp = build_pr_display_table(df)
+    assert list(disp["pr_number"]) == [20, 10]
+    assert disp.iloc[0]["Status"] == "Non-compliant"
+    assert disp.iloc[0]["Failure Reason"] == "Checks: 3 failed"
+    assert disp.iloc[1]["Status"] == "Compliant"
+    assert disp.iloc[1]["Failure Reason"] == ""
+
+    assert build_pr_display_table(df.iloc[0:0]).empty
