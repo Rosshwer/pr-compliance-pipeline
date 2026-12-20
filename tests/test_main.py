@@ -1,0 +1,207 @@
+"""Unit tests for Task 6 - main.py CLI entry point."""
+
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import main
+
+
+def test_parse_args_defaults():
+    args = main.parse_args([])
+    assert args.repo == "home-assistant/core"
+    assert args.days == 7
+    assert args.chunk_days == 5
+    assert args.raw_dir == "data/raw"
+    assert args.data_dir == "data/processed"
+    assert args.report_dir == "reports"
+    assert args.limit is None
+    assert not args.refresh
+    assert not args.skip_extract
+    assert not args.skip_transform
+    assert not args.skip_report
+
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        ["--repo", "no-slash"],
+        ["--repo", "a/b/c"],
+        ["--repo", "owner/"],
+        ["--repo", "owner/my repo"],
+        ["--days", "0"],
+        ["--chunk-days", "0"],
+        ["--limit", "0"],
+        ["--start", "2026-12-15", "--end", "2026-12-12"],
+        ["--skip-extract", "--skip-transform", "--skip-report"],
+    ],
+)
+def test_parse_args_rejects_invalid_values(bad_argv):
+    with pytest.raises(SystemExit) as exc_info:
+        main.parse_args(bad_argv)
+    assert exc_info.value.code == 2
+
+
+def test_resolve_date_range_days_and_explicit():
+    args_days = main.parse_args(["--days", "3"])
+    assert main.resolve_date_range(args_days, today=date(2026, 12, 18)) == (
+        date(2026, 12, 16),
+        date(2026, 12, 18),
+    )
+
+    args_explicit = main.parse_args(["--start", "2026-12-01", "--end", "2026-12-10"])
+    assert main.resolve_date_range(args_explicit, today=date(2026, 12, 18)) == (
+        date(2026, 12, 1),
+        date(2026, 12, 10),
+    )
+
+
+def test_resolve_date_range_future_start_raises():
+    args = main.parse_args(["--start", "2026-12-25"])
+    with pytest.raises(ValueError, match="cannot be after"):
+        main.resolve_date_range(args, today=date(2026, 12, 18))
+
+
+def test_build_paths_uses_double_underscore_slug():
+    paths = main.build_paths("org/demo-repo", "r", "d", "rep")
+    assert paths["prs_dir"] == Path("r/org__demo-repo/prs")
+    assert paths["manifest_path"] == Path("r/org__demo-repo/manifest.json")
+    assert paths["processed_json"] == Path("d/pr_compliance.json")
+
+
+def test_main_runs_all_three_stages_in_order(tmp_path):
+    calls = []
+
+    def fake_extract(**kwargs):
+        calls.append(("extract", kwargs))
+        repo_dir = Path(kwargs["out_root"]) / kwargs["repo"].replace("/", "__")
+        (repo_dir / "prs").mkdir(parents=True, exist_ok=True)
+        (repo_dir / "prs" / "pr_1.json").write_text("{}", encoding="utf-8")
+        (repo_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        return {
+            "prs_found": 1,
+            "prs_fetched_this_run": 1,
+            "prs_skipped_already_saved": 0,
+            "failures": [],
+            "api_calls_this_run": 4,
+        }
+
+    def fake_transform(**kwargs):
+        calls.append(("transform", kwargs))
+        out = Path(kwargs["out_path"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("[{}]", encoding="utf-8")
+        return [{}]
+
+    def fake_report(**kwargs):
+        calls.append(("report", kwargs))
+        return {"total_prs": 1, "compliant_prs": 1, "compliance_rate": 100.0}
+
+    with (
+        patch.object(main, "run_extract", side_effect=fake_extract),
+        patch.object(main, "run_transform", side_effect=fake_transform),
+        patch.object(main, "run_report", side_effect=fake_report),
+    ):
+        rc = main.main([
+            "--repo", "org/demo",
+            "--start", "2026-12-12",
+            "--end", "2026-12-13",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(tmp_path / "proc"),
+            "--report-dir", str(tmp_path / "rep"),
+            "--chunk-days", "2",
+            "--limit", "5",
+            "--refresh",
+        ])
+
+    assert rc == 0
+    assert [name for name, _ in calls] == ["extract", "transform", "report"]
+    assert calls[0][1] == {
+        "repo": "org/demo",
+        "start": date(2026, 12, 12),
+        "end": date(2026, 12, 13),
+        "out_root": str(tmp_path / "raw"),
+        "refresh": True,
+        "chunk_days": 2,
+        "limit": 5,
+    }
+    assert calls[1][1] == {
+        "raw_dir": str(tmp_path / "raw" / "org__demo" / "prs"),
+        "out_path": str(tmp_path / "proc" / "pr_compliance.json"),
+    }
+    assert calls[2][1] == {
+        "in_path": str(tmp_path / "proc" / "pr_compliance.json"),
+        "data_dir": str(tmp_path / "proc"),
+        "report_dir": str(tmp_path / "rep"),
+        "manifest_path": str(tmp_path / "raw" / "org__demo" / "manifest.json"),
+    }
+
+
+def test_main_missing_raw_files_stops_before_transform(tmp_path):
+    with patch.object(main, "run_transform") as mock_transform:
+        rc = main.main([
+            "--skip-extract",
+            "--repo", "org/missing",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(tmp_path / "proc"),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+    assert rc == 1
+    mock_transform.assert_not_called()
+
+
+def test_main_missing_processed_json_stops_before_report(tmp_path):
+    with patch.object(main, "run_report") as mock_report:
+        rc = main.main([
+            "--skip-extract",
+            "--skip-transform",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(tmp_path / "empty_proc"),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+    assert rc == 1
+    mock_report.assert_not_called()
+
+
+def test_main_passes_none_manifest_when_absent_and_respects_skip_report(tmp_path):
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir(parents=True)
+    (proc_dir / "pr_compliance.json").write_text("[{}]", encoding="utf-8")
+
+    with patch.object(
+        main,
+        "run_report",
+        return_value={"total_prs": 1, "compliant_prs": 1, "compliance_rate": 100.0},
+    ) as mock_report:
+        rc = main.main([
+            "--skip-extract",
+            "--skip-transform",
+            "--repo", "org/no-manifest",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(proc_dir),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+    assert rc == 0
+    assert mock_report.call_args.kwargs["manifest_path"] is None
+
+    prs_dir = tmp_path / "raw" / "org__demo" / "prs"
+    prs_dir.mkdir(parents=True)
+    (prs_dir / "pr_1.json").write_text("{}", encoding="utf-8")
+
+    with (
+        patch.object(main, "run_transform", return_value=[{}]) as mock_transform,
+        patch.object(main, "run_report") as mock_report_skipped,
+    ):
+        rc_skip = main.main([
+            "--skip-extract",
+            "--skip-report",
+            "--repo", "org/demo",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(proc_dir),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+    assert rc_skip == 0
+    mock_transform.assert_called_once()
+    mock_report_skipped.assert_not_called()
