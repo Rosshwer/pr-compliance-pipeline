@@ -1,7 +1,7 @@
 """Task 6 - CLI entry point running extract -> transform -> report.
 
 Provides one command to orchestrate all three batch pipeline stages in order:
-    python main.py --repo home-assistant/core --days 2
+    python main.py --repo home-assistant/core --days 7
 
 Use --skip-extract, --skip-transform, or --skip-report to re-run only part of
 the pipeline against files that are already saved on disk.
@@ -19,7 +19,7 @@ from pathlib import Path                                  # Builds cross-platfor
 from src.extract import run_extract
 from src.report import run_report
 from src.transform import run_transform
-from src.utils import setup_logging
+from src.utils import read_json, setup_logging
 
 # Logger tagged with this module's name so log lines show they came from `main`.
 log = logging.getLogger(__name__)
@@ -167,9 +167,29 @@ def build_paths(repo: str, raw_dir: str, data_dir: str, report_dir: str) -> dict
     }
 
 
+def read_manifest_window(manifest_path: Path) -> tuple[date, date] | None:
+    """Read inclusive (start, end) dates from manifest.json, or None if unavailable."""
+    if not manifest_path.exists():
+        return None
+    try:
+        manifest = read_json(manifest_path)
+        start = date.fromisoformat(manifest["start"])
+        end = date.fromisoformat(manifest["end"])
+        if start > end:
+            log.warning("Manifest window in '%s' has start > end; ignoring.", manifest_path)
+            return None
+        return start, end
+    except (OSError, ValueError, KeyError, TypeError):
+        log.warning("Could not read date window from '%s'; skipping window filter.", manifest_path)
+        return None
+
+
 def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
     """Execute the selected pipeline stages in order and return stage summaries."""
     paths = build_paths(args.repo, args.raw_dir, args.data_dir, args.report_dir)
+    manifest_path = paths["manifest_path"]
+    manifest_window: tuple[date, date] | None = None
+    window: tuple[date, date] | None = None
     # Collect each stage's result so callers and main() can log a final summary.
     summary: dict = {
         "repo": args.repo,
@@ -180,7 +200,8 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
 
     # --- Stage 1: Extract (calls GitHub API; skipped when --skip-extract is set) ---
     if not args.skip_extract:
-        start, end = resolve_date_range(args, today=today)
+        window = resolve_date_range(args, today=today)
+        start, end = window
         log.info("Stage 1/3 - Extract: %s (%s to %s)", args.repo, start, end)
         manifest = run_extract(
             repo=args.repo,
@@ -201,6 +222,13 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
         )
     else:
         log.info("Stage 1/3 - Extract: skipped")
+        # When skipping extract, use explicit --start/--end if supplied; otherwise reuse
+        # the saved manifest window so --days's default of 7 never hijacks offline runs.
+        manifest_window = read_manifest_window(manifest_path)
+        if args.start is not None or args.end is not None:
+            window = resolve_date_range(args, today=today)
+        elif manifest_window is not None:
+            window = manifest_window
 
     # --- Stage 2: Transform (offline; converts raw pr_*.json files into compliance records) ---
     if not args.skip_transform:
@@ -211,10 +239,22 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
             raise FileNotFoundError(
                 f"No raw PR files found in '{prs_dir}'. Run without --skip-extract first."
             )
-        log.info("Stage 2/3 - Transform: %s -> %s", prs_dir, paths["processed_json"])
+        t_start, t_end = window if window is not None else (None, None)
+        if window is not None:
+            log.info(
+                "Stage 2/3 - Transform: %s (%s to %s) -> %s",
+                prs_dir,
+                t_start,
+                t_end,
+                paths["processed_json"],
+            )
+        else:
+            log.info("Stage 2/3 - Transform: %s -> %s", prs_dir, paths["processed_json"])
         records = run_transform(
             raw_dir=str(prs_dir),
             out_path=str(paths["processed_json"]),
+            start=t_start,
+            end=t_end,
         )
         summary["transform_count"] = len(records)
     else:
@@ -228,9 +268,22 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
             raise FileNotFoundError(
                 f"Processed file not found at '{processed_json}'. Run without --skip-transform first."
             )
-        # Treat manifest.json as optional: pass None if absent so report.py skips extract
-        # stats cleanly instead of warning about a missing path.
-        manifest_arg = str(paths["manifest_path"]) if paths["manifest_path"].exists() else None
+        # Attach manifest stats only when they describe the same window being reported.
+        if not manifest_path.exists():
+            manifest_arg = None
+        elif args.skip_extract and (manifest_window is None or window != manifest_window):
+            if manifest_window is not None and window is not None:
+                log.info(
+                    "Skipping manifest stats in report: window %s..%s does not match manifest %s..%s.",
+                    window[0],
+                    window[1],
+                    manifest_window[0],
+                    manifest_window[1],
+                )
+            manifest_arg = None
+        else:
+            manifest_arg = str(manifest_path)
+
         log.info("Stage 3/3 - Report: %s -> %s", processed_json, paths["report_dir"])
         summary["report"] = run_report(
             in_path=str(processed_json),

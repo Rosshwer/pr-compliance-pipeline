@@ -130,6 +130,8 @@ def test_main_runs_all_three_stages_in_order(tmp_path):
     assert calls[1][1] == {
         "raw_dir": str(tmp_path / "raw" / "org__demo" / "prs"),
         "out_path": str(tmp_path / "proc" / "pr_compliance.json"),
+        "start": date(2026, 12, 12),
+        "end": date(2026, 12, 13),
     }
     assert calls[2][1] == {
         "in_path": str(tmp_path / "proc" / "pr_compliance.json"),
@@ -205,3 +207,77 @@ def test_main_passes_none_manifest_when_absent_and_respects_skip_report(tmp_path
     assert rc_skip == 0
     mock_transform.assert_called_once()
     mock_report_skipped.assert_not_called()
+
+
+def test_skip_extract_uses_manifest_window_when_no_dates_given(tmp_path):
+    repo_dir = tmp_path / "raw" / "org__demo"
+    (repo_dir / "prs").mkdir(parents=True)
+    (repo_dir / "prs" / "pr_1.json").write_text("{}", encoding="utf-8")
+    manifest_path = repo_dir / "manifest.json"
+    manifest_path.write_text('{"start": "2026-12-07", "end": "2026-12-13"}', encoding="utf-8")
+
+    def fake_transform(**kwargs):
+        out = Path(kwargs["out_path"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("[{}]", encoding="utf-8")
+        return [{}]
+
+    with (
+        patch.object(main, "run_transform", side_effect=fake_transform) as mock_transform,
+        patch.object(
+            main,
+            "run_report",
+            return_value={"total_prs": 1, "compliant_prs": 1, "compliance_rate": 100.0},
+        ) as mock_report,
+    ):
+        rc = main.main([
+            "--skip-extract",
+            "--repo", "org/demo",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(tmp_path / "proc"),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+
+    assert rc == 0
+    assert mock_transform.call_args.kwargs["start"] == date(2026, 12, 7)
+    assert mock_transform.call_args.kwargs["end"] == date(2026, 12, 13)
+    assert mock_report.call_args.kwargs["manifest_path"] == str(manifest_path)
+
+
+def test_skip_extract_explicit_dates_override_and_drop_mismatched_manifest(tmp_path):
+    repo_dir = tmp_path / "raw" / "org__demo"
+    (repo_dir / "prs").mkdir(parents=True)
+    (repo_dir / "prs" / "pr_1.json").write_text("{}", encoding="utf-8")
+    (repo_dir / "manifest.json").write_text(
+        '{"start": "2026-12-07", "end": "2026-12-13"}',
+        encoding="utf-8",
+    )
+
+    def fake_transform(**kwargs):
+        out = Path(kwargs["out_path"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("[{}]", encoding="utf-8")
+        return [{}]
+
+    with (
+        patch.object(main, "run_transform", side_effect=fake_transform) as mock_transform,
+        patch.object(
+            main,
+            "run_report",
+            return_value={"total_prs": 1, "compliant_prs": 1, "compliance_rate": 100.0},
+        ) as mock_report,
+    ):
+        rc = main.main([
+            "--skip-extract",
+            "--repo", "org/demo",
+            "--start", "2026-12-17",
+            "--end", "2026-12-23",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(tmp_path / "proc"),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+
+    assert rc == 0
+    assert mock_transform.call_args.kwargs["start"] == date(2026, 12, 17)
+    assert mock_transform.call_args.kwargs["end"] == date(2026, 12, 23)
+    assert mock_report.call_args.kwargs["manifest_path"] is None

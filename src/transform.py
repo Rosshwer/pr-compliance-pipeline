@@ -1,10 +1,10 @@
 """Task 3 - Transform: apply compliance rules to raw PR JSON files."""
 
 # --- Built-in Python library imports ---
-import argparse               # Parses command-line flags like --raw-dir and --out
-import logging                # Writes timestamped status logs (INFO/WARNING/ERROR)
-from datetime import datetime # Converts timestamp strings into math-ready date/time objects
-from pathlib import Path      # Handles file paths cleanly across Windows, Mac, and Linux
+import argparse                                # Parses command-line flags like --raw-dir and --out
+import logging                                 # Writes timestamped status logs (INFO/WARNING/ERROR)
+from datetime import date, datetime, timezone  # Converts timestamp strings and handles UTC date filtering
+from pathlib import Path                       # Handles file paths cleanly across Windows, Mac, and Linux
 
 # --- Project helper imports (from src/utils.py) ---
 from src.utils import read_json, setup_logging, write_json
@@ -211,20 +211,62 @@ def transform_pr(bundle: dict) -> dict:
     return record
 
 
-def run_transform(raw_dir: str = "data/raw/home-assistant__core/prs",
-                  out_path: str = "data/processed/pr_compliance.json") -> list[dict]:
-    """Read all raw PR files, transform them, and save processed records."""
+def _merged_utc_date(bundle: dict) -> date | None:
+    """Return the PR's merge date in UTC, or None if merged_at is missing."""
+    merged_at = (bundle.get("pr") or {}).get("merged_at")
+    if not merged_at:
+        return None
+    dt = datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        return dt.date()
+    return dt.astimezone(timezone.utc).date()
+
+
+def run_transform(
+    raw_dir: str = "data/raw/home-assistant__core/prs",
+    out_path: str = "data/processed/pr_compliance.json",
+    start: date | None = None,
+    end: date | None = None,
+) -> list[dict]:
+    """Read raw PR files, optionally filter by inclusive UTC merge date, and save records."""
+    if start and end and start > end:
+        raise ValueError(f"Start date ({start}) cannot be after end date ({end}).")
+
     # Find every saved pr_*.json file in raw_dir and sort them in predictable order.
     pr_files = sorted(Path(raw_dir).glob("pr_*.json"))
 
-    # Load each JSON file, transform it into a flat compliance dict, and collect all results.
-    records = [transform_pr(read_json(path)) for path in pr_files]
+    filtering = start is not None or end is not None
+    records = []
+    skipped_out_of_window = 0
+
+    for path in pr_files:
+        bundle = read_json(path)
+        if filtering:
+            merged_date = _merged_utc_date(bundle)
+            if (
+                merged_date is None
+                or (start is not None and merged_date < start)
+                or (end is not None and merged_date > end)
+            ):
+                skipped_out_of_window += 1
+                continue
+        records.append(transform_pr(bundle))
 
     # Atomically write the list of transformed records to the processed JSON output file.
     write_json(out_path, records)
 
-    # Log a single summary line showing how many PRs were processed and where they were saved.
-    log.info("Transformed %d PRs -> %s", len(records), out_path)
+    # Log a summary line showing how many PRs were processed (and skipped if filtered).
+    if filtering:
+        log.info(
+            "Transformed %d PRs (%d skipped outside %s..%s) -> %s",
+            len(records),
+            skipped_out_of_window,
+            start or "any",
+            end or "any",
+            out_path,
+        )
+    else:
+        log.info("Transformed %d PRs -> %s", len(records), out_path)
     return records
 
 
@@ -234,11 +276,24 @@ def main():
     parser = argparse.ArgumentParser(description="Transform raw PR JSON into compliance records.")
     parser.add_argument("--raw-dir", default="data/raw/home-assistant__core/prs")
     parser.add_argument("--out", default="data/processed/pr_compliance.json")
+    parser.add_argument(
+        "--start",
+        type=date.fromisoformat,
+        help="Optional first UTC merge date in YYYY-MM-DD format.",
+    )
+    parser.add_argument(
+        "--end",
+        type=date.fromisoformat,
+        help="Optional last UTC merge date in YYYY-MM-DD format.",
+    )
     args = parser.parse_args()
+
+    if args.start and args.end and args.start > args.end:
+        parser.error("--start cannot be after --end.")
 
     # Turn on formatted logging and run the offline transformation.
     setup_logging()
-    run_transform(args.raw_dir, args.out)
+    run_transform(args.raw_dir, args.out, start=args.start, end=args.end)
 
 
 # Run main() only when executed directly (`python -m src.transform`),
