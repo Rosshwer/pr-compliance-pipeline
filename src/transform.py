@@ -88,8 +88,11 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
     # Final review verdict: >= 1 valid approval on head_sha AND zero unresolved change requests.
     review_passed = (approver_count >= 1) and (not has_unresolved_changes_requested)
 
-    # Diagnostic flag: True when the author merged their own PR with zero valid approvals.
-    self_merged_without_review = (merged_by == author) and (approver_count == 0)
+    # Diagnostic flag: True when a known author merged their own PR with zero valid approvals.
+    # Guard against `None == None` if both author and merged_by accounts are missing/deleted.
+    self_merged_without_review = (
+        (merged_by is not None) and (merged_by == author) and (approver_count == 0)
+    )
 
     return {
         "review_passed": review_passed,
@@ -127,20 +130,20 @@ def evaluate_checks(pr: dict, check_runs: list[dict], combined_status: dict) -> 
             # First time seeing this check name; record it.
             latest_runs[name] = run
 
-    # Shared counters across BOTH check_runs (Step 2) and commit statuses (Step 3).
+    # Shared counters and failing-name list across BOTH check_runs (Step 2) and statuses (Step 3).
     total_checks = 0
     passed_checks = 0
-    failed_checks = 0
+    failed_checks = []
 
     # STEP 2: Evaluate each deduplicated GitHub Actions check run.
-    for c in latest_runs.values():
+    for name, c in latest_runs.items():
         total_checks += 1
         # Must be finished ("completed") AND have a conclusion in {"success", "skipped"}.
         # Everything else (failure, cancelled, timed_out, neutral, in_progress, etc.) fails.
         if c.get("status") == "completed" and c.get("conclusion") in PASSING_CONCLUSIONS:
             passed_checks += 1
         else:
-            failed_checks += 1
+            failed_checks.append(name)
 
     # STEP 3: Evaluate legacy/external commit statuses (e.g., CodeRabbit, ha-bot).
     # Defaults to [] if "statuses" is missing from combined_status.
@@ -150,18 +153,22 @@ def evaluate_checks(pr: dict, check_runs: list[dict], combined_status: dict) -> 
         if st.get("state") == "success":
             passed_checks += 1
         else:
-            failed_checks += 1
+            status_name = st.get("context") or "unknown-status"
+            failed_checks.append(status_name)
 
-    # STEP 4: Final booleans calculated AFTER both check sources are tallied.
+    # STEP 4: Sort failing names for stable output, then compute count and final booleans.
+    failed_checks.sort()
+    failed_check_count = len(failed_checks)
     no_checks_configured = (total_checks == 0)
     # Require at least 1 check to exist AND zero failures across all checks/statuses.
-    checks_passed = (total_checks > 0) and (failed_checks == 0)
+    checks_passed = (total_checks > 0) and (failed_check_count == 0)
 
     return {
         "checks_passed": checks_passed,
         "total_checks": total_checks,
         "passed_checks": passed_checks,
         "failed_checks": failed_checks,
+        "failed_check_count": failed_check_count,
         "had_check_reruns": had_check_reruns,
         "no_checks_configured": no_checks_configured,
     }

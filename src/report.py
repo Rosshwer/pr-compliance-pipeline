@@ -66,6 +66,19 @@ def _choose_time_bucket(merged_ts: pd.Series) -> dict:
     }
 
 
+def _extract_failed_check_names(value) -> list[str]:
+    """Convert failed_checks from JSON list, Parquet array, or CSV text into a list[str]."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, (list, tuple, set)) or (
+        pd.api.types.is_list_like(value) and not isinstance(value, dict)
+    ):
+        return [str(item) for item in value if item is not None and str(item)]
+    return []
+
+
 def _failure_reason(row: pd.Series) -> str:
     """Build a plain-English reason string for one non-compliant PR."""
     reasons = []
@@ -84,7 +97,16 @@ def _failure_reason(row: pd.Series) -> str:
         if row["no_checks_configured"]:
             reasons.append("Checks: none configured")
         else:
-            reasons.append(f"Checks: {int(row['failed_checks'])} failed")
+            failed_names = _extract_failed_check_names(row["failed_checks"])
+            count = (
+                int(row["failed_check_count"])
+                if "failed_check_count" in row.index and pd.notna(row["failed_check_count"])
+                else len(failed_names)
+            )
+            if failed_names:
+                reasons.append(f"Checks: {count} failed ({', '.join(failed_names)})")
+            else:
+                reasons.append(f"Checks: {count} failed")
 
     return "; ".join(reasons)
 
@@ -94,9 +116,16 @@ def save_tabular_exports(df: pd.DataFrame, csv_path: Path, parquet_path: Path) -
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Keep exact schema from pr_compliance.json; index=False omits pandas row numbers.
-    df.to_csv(csv_path, index=False, encoding="utf-8")
+    # Keep the structured list[str] intact in Parquet without mutating the caller's df.
     df.to_parquet(parquet_path, index=False)
+
+    # Flatten failed_checks to plain comma-separated text only in the CSV copy for Excel.
+    csv_df = df.copy()
+    if "failed_checks" in csv_df.columns:
+        csv_df["failed_checks"] = csv_df["failed_checks"].apply(
+            lambda value: ", ".join(_extract_failed_check_names(value))
+        )
+    csv_df.to_csv(csv_path, index=False, encoding="utf-8")
 
 
 def build_compliance_chart(
@@ -312,10 +341,11 @@ def build_summary_markdown(
         ])
         for _, row in failed_df.iterrows():
             safe_title = str(row["title"]).replace("|", "\\|")
+            safe_reason = _failure_reason(row).replace("|", "\\|")
             pr_link = f"[#{int(row['pr_number'])}]({row['html_url']})"
             lines.append(
                 f"| {pr_link} | `{row['author']}` | {row['time_to_merge_hours']} | "
-                f"{_failure_reason(row)} | {safe_title} |"
+                f"{safe_reason} | {safe_title} |"
             )
 
     dup_prs = int(df["pr_number"].duplicated().sum())
