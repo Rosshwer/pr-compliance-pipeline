@@ -54,7 +54,8 @@ def test_valid_approval_and_passing_checks_is_compliant():
     assert rec["checks_passed"] is True
     assert rec["total_checks"] == 3
     assert rec["passed_checks"] == 3
-    assert rec["failed_checks"] == 0
+    assert rec["failed_checks"] == []
+    assert rec["failed_check_count"] == 0
     assert rec["compliant"] is True
     assert rec["time_to_merge_hours"] == 2.0
 
@@ -170,6 +171,8 @@ def test_no_checks_configured_fails():
     res = evaluate_checks(make_bundle()["pr"], check_runs=[], combined_status={"statuses": []})
     assert res["no_checks_configured"] is True
     assert res["total_checks"] == 0
+    assert res["failed_checks"] == []
+    assert res["failed_check_count"] == 0
     assert res["checks_passed"] is False
 
 
@@ -183,7 +186,8 @@ def test_skipped_passes_but_neutral_and_cancelled_fail():
     res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": []})
     assert res["total_checks"] == 4
     assert res["passed_checks"] == 1
-    assert res["failed_checks"] == 3
+    assert res["failed_checks"] == ["bad-cancel", "bad-neutral", "still-running"]
+    assert res["failed_check_count"] == 3
     assert res["checks_passed"] is False
 
 
@@ -196,7 +200,8 @@ def test_check_reruns_deduplicated_by_highest_id():
     assert res["had_check_reruns"] is True
     assert res["total_checks"] == 1
     assert res["passed_checks"] == 1
-    assert res["failed_checks"] == 0
+    assert res["failed_checks"] == []
+    assert res["failed_check_count"] == 0
     assert res["checks_passed"] is True
 
 
@@ -205,7 +210,16 @@ def test_combined_status_pending_or_failure_fails():
     statuses = [{"context": "ha-bot", "state": "pending"}]
     res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": statuses})
     assert res["total_checks"] == 2
-    assert res["failed_checks"] == 1
+    assert res["failed_checks"] == ["ha-bot"]
+    assert res["failed_check_count"] == 1
+    assert res["checks_passed"] is False
+
+
+def test_combined_status_missing_context_uses_fallback():
+    statuses = [{"state": "failure"}, {"context": None, "state": "error"}]
+    res = evaluate_checks(make_bundle()["pr"], [], {"statuses": statuses})
+    assert res["failed_checks"] == ["unknown-status", "unknown-status"]
+    assert res["failed_check_count"] == 2
     assert res["checks_passed"] is False
 
 
@@ -219,4 +233,16 @@ def test_deleted_user_none_does_not_crash():
     assert is_bot(None) is False
     rec = transform_pr(bundle)
     assert rec["author"] is None
+    assert rec["merged_by"] is None
     assert rec["approver_count"] == 0
+    assert rec["self_merged_without_review"] is False
+
+
+def test_missing_author_or_merger_not_flagged_as_self_merge():
+    # Known author, missing merged_by -> not flagged as self-merge
+    bundle_no_merger = make_bundle(author="alice", merged_by=None, reviews=[])
+    assert evaluate_reviews(bundle_no_merger["pr"], bundle_no_merger["reviews"])["self_merged_without_review"] is False
+
+    # Missing author, known merged_by -> not flagged as self-merge
+    bundle_no_author = make_bundle(author=None, merged_by="bob", reviews=[])
+    assert evaluate_reviews(bundle_no_author["pr"], bundle_no_author["reviews"])["self_merged_without_review"] is False

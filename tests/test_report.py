@@ -35,7 +35,8 @@ def _make_record(**overrides) -> dict:
         "checks_passed": True,
         "total_checks": 5,
         "passed_checks": 5,
-        "failed_checks": 0,
+        "failed_checks": [],
+        "failed_check_count": 0,
         "had_check_reruns": False,
         "no_checks_configured": False,
         "compliant": True,
@@ -79,7 +80,8 @@ def test_failure_reason_variants():
         checks_passed=False,
         total_checks=0,
         passed_checks=0,
-        failed_checks=0,
+        failed_checks=[],
+        failed_check_count=0,
         no_checks_configured=True,
         compliant=False,
     ))
@@ -90,17 +92,35 @@ def test_failure_reason_variants():
         review_passed=False,
         approver_count=0,
         checks_passed=False,
-        failed_checks=2,
+        failed_checks=["lint", "pytest"],
+        failed_check_count=2,
         passed_checks=3,
         compliant=False,
     ))
-    assert _failure_reason(row_both) == "Review: no qualifying human approval; Checks: 2 failed"
+    assert _failure_reason(row_both) == (
+        "Review: no qualifying human approval; Checks: 2 failed (lint, pytest)"
+    )
+
+    # Checks: works when failed_checks was read back as a CSV string
+    row_csv = pd.Series(_make_record(
+        checks_passed=False,
+        failed_checks="lint, pytest",
+        failed_check_count=2,
+        compliant=False,
+    ))
+    assert _failure_reason(row_csv) == "Checks: 2 failed (lint, pytest)"
 
 
 def test_save_tabular_exports_round_trip(tmp_path):
     df = pd.DataFrame([
         _make_record(pr_number=1),
-        _make_record(pr_number=2, compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(
+            pr_number=2,
+            compliant=False,
+            checks_passed=False,
+            failed_checks=["lint", "pytest"],
+            failed_check_count=2,
+        ),
     ])
     csv_path = tmp_path / "data" / "pr_compliance.csv"
     parquet_path = tmp_path / "data" / "pr_compliance.parquet"
@@ -116,6 +136,14 @@ def test_save_tabular_exports_round_trip(tmp_path):
     assert list(pq_df.columns) == list(df.columns)
     assert bool(pq_df.loc[0, "compliant"]) is True
     assert bool(pq_df.loc[1, "compliant"]) is False
+    # CSV flattens failed_checks to plain text; empty cell reads back as NaN
+    assert pd.isna(csv_df.loc[0, "failed_checks"])
+    assert csv_df.loc[1, "failed_checks"] == "lint, pytest"
+    assert int(csv_df.loc[1, "failed_check_count"]) == 2
+    # Parquet preserves structured list[str], and original df is untouched
+    assert list(pq_df.loc[0, "failed_checks"]) == []
+    assert list(pq_df.loc[1, "failed_checks"]) == ["lint", "pytest"]
+    assert df.loc[1, "failed_checks"] == ["lint", "pytest"]
 
 
 def test_build_compliance_chart_creates_png(tmp_path):
@@ -125,7 +153,8 @@ def test_build_compliance_chart_creates_png(tmp_path):
             pr_number=2,
             merged_at="2026-12-12T10:00:00Z",
             checks_passed=False,
-            failed_checks=1,
+            failed_checks=["pytest"],
+            failed_check_count=1,
             compliant=False,
         ),
     ])
@@ -178,7 +207,8 @@ def test_run_report_end_to_end(tmp_path):
             pr_number=2,
             merged_at="2026-12-12T12:00:00Z",
             checks_passed=False,
-            failed_checks=3,
+            failed_checks=["build", "lint", "pytest"],
+            failed_check_count=3,
             compliant=False,
         ),
     ])
@@ -192,6 +222,8 @@ def test_run_report_end_to_end(tmp_path):
     assert (data_dir / "pr_compliance.parquet").exists()
     assert (report_dir / "compliance_chart.png").exists()
     assert (report_dir / "summary.md").exists()
+    summary = (report_dir / "summary.md").read_text(encoding="utf-8")
+    assert "Checks: 3 failed (build, lint, pytest)" in summary
 
 
 def test_run_report_empty_input_raises(tmp_path):
@@ -244,16 +276,16 @@ def test_choose_time_bucket_switches_by_span():
 
 def test_build_summary_markdown_top_five_authors():
     records = [
-        _make_record(pr_number=1, author="top_author", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=1, author="top_author", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
         _make_record(pr_number=2, author="top_author", compliant=False, review_passed=False, approver_count=0),
         _make_record(pr_number=3, author="top_author", compliant=True),
-        _make_record(pr_number=4, author="busy_one", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=4, author="busy_one", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
         _make_record(pr_number=5, author="busy_one", compliant=True),
         _make_record(pr_number=6, author="busy_one", compliant=True),
-        _make_record(pr_number=7, author="alpha", compliant=False, checks_passed=False, failed_checks=1),
-        _make_record(pr_number=8, author="beta", compliant=False, checks_passed=False, failed_checks=1),
-        _make_record(pr_number=9, author="gamma", compliant=False, checks_passed=False, failed_checks=1),
-        _make_record(pr_number=10, author="zeta", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=7, author="alpha", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
+        _make_record(pr_number=8, author="beta", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
+        _make_record(pr_number=9, author="gamma", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
+        _make_record(pr_number=10, author="zeta", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
     ]
 
     md = build_summary_markdown(pd.DataFrame(records))
@@ -291,7 +323,8 @@ def test_run_report_with_manifest_and_missing_manifest(tmp_path):
             merged_at="2026-12-10T02:00:00Z",
             compliant=False,
             checks_passed=False,
-            failed_checks=1,
+            failed_checks=["pytest"],
+            failed_check_count=1,
         ),
     ])
     write_json(manifest_path, {

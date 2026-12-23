@@ -131,6 +131,7 @@ def compute_kpis(df: pd.DataFrame) -> dict:
             "checks_passed": 0,
             "checks_rate": 0.0,
             "both_failed": 0,
+            "both_failed_rate": 0.0,
             "median_hours": 0.0,
             "mean_hours": 0.0,
             "unresolved_cr": 0,
@@ -148,6 +149,7 @@ def compute_kpis(df: pd.DataFrame) -> dict:
     compliant = int(comp_mask.sum())
     review_pass = int(rev_mask.sum())
     checks_pass = int(chk_mask.sum())
+    both_failed = int((~rev_mask & ~chk_mask).sum())
 
     return {
         "total_prs": total,
@@ -158,7 +160,8 @@ def compute_kpis(df: pd.DataFrame) -> dict:
         "review_rate": _pct(review_pass, total),
         "checks_passed": checks_pass,
         "checks_rate": _pct(checks_pass, total),
-        "both_failed": int((~rev_mask & ~chk_mask).sum()),
+        "both_failed": both_failed,
+        "both_failed_rate": _pct(both_failed, total),
         "median_hours": round(float(df["time_to_merge_hours"].median()), 2),
         "mean_hours": round(float(df["time_to_merge_hours"].mean()), 2),
         "unresolved_cr": int(df["has_unresolved_changes_requested"].astype(bool).sum()),
@@ -291,8 +294,8 @@ def build_pr_display_table(df: pd.DataFrame) -> pd.DataFrame:
         "Bot",
         "Merged At (UTC)",
         "Time to Merge (hrs)",
-        "Failure Reason",
         "Title",
+        "Failure Reason",
         "pr_number",
     ]
     if df.empty:
@@ -310,8 +313,8 @@ def build_pr_display_table(df: pd.DataFrame) -> pd.DataFrame:
         "Bot": work["author_is_bot"].astype(bool),
         "Merged At (UTC)": work["merged_dt"].dt.strftime("%Y-%m-%d %H:%M"),
         "Time to Merge (hrs)": work["time_to_merge_hours"].astype(float).round(2),
-        "Failure Reason": work["failure_reason"].astype(str),
         "Title": work["title"].astype(str),
+        "Failure Reason": work["failure_reason"].astype(str),
         "pr_number": work["pr_number"].astype(int),
     })
 
@@ -479,7 +482,7 @@ def main() -> None:
     kpis = compute_kpis(filtered_df)
 
     # --- Headline KPIs ---
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Merged PRs", kpis["total_prs"])
     c2.metric(
         "Overall Compliance",
@@ -489,20 +492,27 @@ def main() -> None:
         delta_arrow="off",
     )
     c3.metric(
-        "Code Review Passed",
+        "Review Passed",
         f"{kpis['review_rate']:.1f}%",
         f"{kpis['review_passed']} / {kpis['total_prs']} passed",
         delta_color="off",
         delta_arrow="off",
     )
     c4.metric(
-        "Automated Checks Passed",
+        "Checks Passed",
         f"{kpis['checks_rate']:.1f}%",
         f"{kpis['checks_passed']} / {kpis['total_prs']} passed",
         delta_color="off",
         delta_arrow="off",
     )
     c5.metric(
+        "Failed Both",
+        f"{kpis['both_failed_rate']:.1f}%",
+        f"{kpis['both_failed']} / {kpis['total_prs']} failed both",
+        delta_color="off",
+        delta_arrow="off",
+    )
+    c6.metric(
         "Median Time to Merge",
         f"{kpis['median_hours']} hrs",
         f"Avg: {kpis['mean_hours']} hrs",
@@ -582,9 +592,10 @@ def main() -> None:
                 width="small",
             ),
             "Bot": st.column_config.CheckboxColumn("Bot", width=55),
+            "Merged At (UTC)": st.column_config.TextColumn("Merged (UTC)"),
+            "Time to Merge (hrs)": st.column_config.NumberColumn("Merge (hrs)", format="%.2f"),
+            "Title": st.column_config.TextColumn("Title", width=260),
             "Failure Reason": st.column_config.TextColumn("Failure Reason", width=260),
-            "Title": st.column_config.TextColumn("Title", width="large"),
-            "Time to Merge (hrs)": st.column_config.NumberColumn(format="%.2f"),
         },
     )
 

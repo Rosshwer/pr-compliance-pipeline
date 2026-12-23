@@ -39,7 +39,8 @@ def _make_record(**overrides) -> dict:
         "checks_passed": True,
         "total_checks": 5,
         "passed_checks": 5,
-        "failed_checks": 0,
+        "failed_checks": [],
+        "failed_check_count": 0,
         "had_check_reruns": False,
         "no_checks_configured": False,
         "compliant": True,
@@ -93,7 +94,8 @@ def test_filter_prs_date_status_bots_authors_and_search():
             author_is_bot=True,
             merged_at="2026-12-13T07:00:00Z",
             checks_passed=False,
-            failed_checks=1,
+            failed_checks=["lint"],
+            failed_check_count=1,
             compliant=False,
             title="Update types-pexpect",
         ),
@@ -114,6 +116,7 @@ def test_filter_prs_date_status_bots_authors_and_search():
     assert list(filter_prs(df, include_bots=False)["pr_number"]) == [1, 3]
     assert list(filter_prs(df, authors=["darkrain-nl"])["pr_number"]) == [3]
     assert list(filter_prs(df, search_query="older commit")["pr_number"]) == [1]
+    assert list(filter_prs(df, search_query="lint")["pr_number"]) == [2]
     assert list(filter_prs(df, search_query="2")["pr_number"]) == [2]
     assert filter_prs(df, search_query="no-match").empty
 
@@ -127,7 +130,8 @@ def test_compute_kpis_populated_and_empty():
             review_passed=False,
             approved_on_older_commit=True,
             checks_passed=False,
-            failed_checks=2,
+            failed_checks=["lint", "pytest"],
+            failed_check_count=2,
             had_check_reruns=True,
             compliant=False,
         ),
@@ -138,6 +142,7 @@ def test_compute_kpis_populated_and_empty():
     assert kpis["compliant_prs"] == 1
     assert kpis["compliance_rate"] == 50.0
     assert kpis["both_failed"] == 1
+    assert kpis["both_failed_rate"] == 50.0
     assert kpis["older_commit"] == 1
     assert kpis["reruns"] == 1
     assert kpis["median_hours"] == 6.0
@@ -145,13 +150,15 @@ def test_compute_kpis_populated_and_empty():
     empty_kpis = compute_kpis(df.iloc[0:0])
     assert empty_kpis["total_prs"] == 0
     assert empty_kpis["compliance_rate"] == 0.0
+    assert empty_kpis["both_failed"] == 0
+    assert empty_kpis["both_failed_rate"] == 0.0
     assert empty_kpis["median_hours"] == 0.0
 
 
 def test_build_time_bucket_table_utc_order_and_modes():
     df_short = pd.DataFrame([
         _make_record(pr_number=1, merged_at="2026-12-12T13:00:00Z", compliant=True),
-        _make_record(pr_number=2, merged_at="2026-12-13T07:00:00Z", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=2, merged_at="2026-12-13T07:00:00Z", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
     ])
     long_df, ordered_labels, info = build_time_bucket_table(df_short)
     assert ordered_labels == ["Dec 12 12:00", "Dec 13 06:00"]
@@ -170,10 +177,10 @@ def test_build_time_bucket_table_utc_order_and_modes():
 
 def test_build_control_breakdown_and_top_authors():
     df = pd.DataFrame([
-        _make_record(pr_number=1, author="alice", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=1, author="alice", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
         _make_record(pr_number=2, author="alice", compliant=False, review_passed=False, approver_count=0),
         _make_record(pr_number=3, author="alice", compliant=True),
-        _make_record(pr_number=4, author="bob", compliant=False, checks_passed=False, failed_checks=1),
+        _make_record(pr_number=4, author="bob", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
         _make_record(pr_number=5, author="bob", compliant=True),
     ])
 
@@ -200,14 +207,15 @@ def test_build_pr_display_table_sorting_and_empty():
             merged_at="2026-12-13T08:00:00Z",
             compliant=False,
             checks_passed=False,
-            failed_checks=3,
+            failed_checks=["build", "lint", "pytest"],
+            failed_check_count=3,
         ),
     ])
 
     disp = build_pr_display_table(df)
     assert list(disp["pr_number"]) == [20, 10]
     assert disp.iloc[0]["Status"] == "Non-compliant"
-    assert disp.iloc[0]["Failure Reason"] == "Checks: 3 failed"
+    assert disp.iloc[0]["Failure Reason"] == "Checks: 3 failed (build, lint, pytest)"
     assert disp.iloc[1]["Status"] == "Compliant"
     assert disp.iloc[1]["Failure Reason"] == ""
 
