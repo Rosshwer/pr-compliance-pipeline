@@ -168,3 +168,32 @@ def test_run_extract_saves_files_caches_and_records_failures(tmp_path):
     second = run_extract("o/r", date(2026, 12, 1), date(2026, 12, 1), out_root=str(tmp_path), client=client)
     assert second["prs_skipped_already_saved"] == 2                      # cached: only 12 is retried
     assert client.call_count - calls_before == 1 + 1                     # one search call + the failed PR 12
+
+
+def test_validate_date_range_accepts_30_days_and_rejects_over_limit():
+    assert extract.validate_date_range(date(2026, 12, 1), date(2026, 12, 30)) == 30
+
+    with pytest.raises(ValueError, match="30-day maximum"):
+        extract.validate_date_range(date(2026, 12, 1), date(2026, 12, 31))
+
+    with pytest.raises(ValueError, match="cannot be after"):
+        extract.validate_date_range(date(2026, 12, 10), date(2026, 12, 5))
+
+
+def test_extract_parse_args_enforces_30_day_cap():
+    assert extract.parse_args([]).days == 7
+    assert extract.parse_args(["--days", "30"]).days == 30
+
+    for bad_argv in [
+        ["--days", "0"],
+        ["--days", "31"],
+        ["--start", "2026-11-01", "--end", "2026-12-02"],
+    ]:
+        with pytest.raises(SystemExit) as exc_info:
+            extract.parse_args(bad_argv)
+        assert exc_info.value.code == 2
+
+
+def test_run_extract_rejects_span_over_30_days(tmp_path):
+    with pytest.raises(ValueError, match="30-day maximum"):
+        run_extract("o/r", date(2026, 11, 1), date(2026, 12, 2), out_root=str(tmp_path), client=make_client())

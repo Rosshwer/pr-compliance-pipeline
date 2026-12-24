@@ -23,11 +23,26 @@ log = logging.getLogger(__name__)
 
 API_URL = "https://api.github.com"
 API_VERSION = "2026-03-10"
+DEFAULT_DAYS = 7                  # default lookback window (inclusive)
+MAX_WINDOW_DAYS = 30              # hard cap on inclusive extraction/audit window
 SEARCH_RESULT_CAP = 1000          # GitHub's search returns at most 1,000 results
 SEARCH_PAUSE_SECONDS = 2.1        # search allows 30 requests per minute
 LOW_QUOTA_THRESHOLD = 10          # sleep until the reset when this few calls remain
 RETRYABLE_STATUS = {500, 502, 503, 504}
 MAX_RATE_LIMIT_WAITS = 10         # give up if we are still blocked after this many waits
+
+
+def validate_date_range(start: date, end: date, max_days: int = MAX_WINDOW_DAYS) -> int:
+    """Validate an inclusive (start, end) date range and return its length in days."""
+    if start > end:
+        raise ValueError(f"Start date ({start}) cannot be after end date ({end}).")
+    span_days = (end - start).days + 1
+    if span_days > max_days:
+        raise ValueError(
+            f"Date range spans {span_days} days ({start} to {end}), "
+            f"exceeding the {max_days}-day maximum."
+        )
+    return span_days
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +235,7 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
     be started again. Use refresh=True to download everything again.
     Returns a summary dictionary, which is also saved as manifest.json.
     """
+    validate_date_range(start, end)
     client = client or GitHubClient(load_token())
     out_dir = Path(out_root) / repo.replace("/", "__")
     pr_dir = out_dir / "prs"
@@ -275,14 +291,32 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Download merged PRs and their review/check data.")
     parser.add_argument("--repo", default="home-assistant/core", help="owner/repo (default: home-assistant/core)")
-    parser.add_argument("--days", type=int, default=7, help="how many days back, including today (default 7)")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=DEFAULT_DAYS,
+        help=f"how many days back, including today (default {DEFAULT_DAYS}, max {MAX_WINDOW_DAYS})",
+    )
     parser.add_argument("--start", type=date.fromisoformat, help="first merge date, YYYY-MM-DD (overrides --days)")
     parser.add_argument("--end", type=date.fromisoformat, help="last merge date, YYYY-MM-DD (default today, UTC)")
     parser.add_argument("--out", default="data/raw", help="output folder (default data/raw)")
     parser.add_argument("--chunk-days", type=int, default=5, help="search window size in days (default 5)")
     parser.add_argument("--limit", type=int, help="only fetch this many PRs (handy for testing)")
     parser.add_argument("--refresh", action="store_true", help="download PRs again even if already saved")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+
+    if args.days < 1 or args.days > MAX_WINDOW_DAYS:
+        parser.error(f"--days must be between 1 and {MAX_WINDOW_DAYS}.")
+    if args.chunk_days < 1:
+        parser.error("--chunk-days must be at least 1.")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1.")
+    if args.start and args.end:
+        try:
+            validate_date_range(args.start, args.end)
+        except ValueError as exc:
+            parser.error(str(exc))
+    return args
 
 
 def main(argv=None):
@@ -290,6 +324,7 @@ def main(argv=None):
     setup_logging()
     end = args.end or datetime.now(timezone.utc).date()
     start = args.start or end - timedelta(days=args.days - 1)
+    validate_date_range(start, end)
     manifest = run_extract(args.repo, start, end, out_root=args.out, refresh=args.refresh,
                            chunk_days=args.chunk_days, limit=args.limit)
     log.info("Done: %d fetched, %d skipped, %d failed, %d API calls.",

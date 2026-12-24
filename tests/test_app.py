@@ -6,14 +6,17 @@ import pytest
 
 from src.app import (
     build_control_breakdown_table,
+    build_day_presets,
     build_pr_display_table,
     build_time_bucket_table,
     build_top_authors_table,
     compute_kpis,
     filter_prs,
+    find_missing_dates,
     load_compliance_data,
     load_manifest,
     prepare_dataframe,
+    resolve_preset_range,
 )
 from src.utils import write_json
 
@@ -220,3 +223,38 @@ def test_build_pr_display_table_sorting_and_empty():
     assert disp.iloc[1]["Failure Reason"] == ""
 
     assert build_pr_display_table(df.iloc[0:0]).empty
+
+
+def test_build_day_presets_scopes_to_loaded_window():
+    opts1, def1, unavail1, span1 = build_day_presets(date(2026, 12, 13), date(2026, 12, 13))
+    assert (opts1, def1, unavail1, span1) == (["1D", "Custom"], "1D", ["7D", "14D", "30D"], 1)
+
+    opts7, def7, unavail7, span7 = build_day_presets(date(2026, 12, 7), date(2026, 12, 13))
+    assert (opts7, def7, unavail7, span7) == (["1D", "7D", "Custom"], "7D", ["14D", "30D"], 7)
+
+    opts10, def10, unavail10, span10 = build_day_presets(date(2026, 12, 1), date(2026, 12, 10))
+    assert (opts10, def10, unavail10, span10) == (["All", "1D", "7D", "Custom"], "All", ["14D", "30D"], 10)
+
+    opts30, def30, unavail30, span30 = build_day_presets(date(2026, 12, 1), date(2026, 12, 30))
+    assert (opts30, def30, unavail30, span30) == (["1D", "7D", "14D", "30D", "Custom"], "30D", [], 30)
+
+
+def test_resolve_preset_range_clamps_to_loaded_bounds():
+    min_d, max_d = date(2026, 12, 7), date(2026, 12, 13)
+    assert resolve_preset_range("1D", min_d, max_d) == (date(2026, 12, 13), date(2026, 12, 13))
+    assert resolve_preset_range("7D", min_d, max_d) == (date(2026, 12, 7), date(2026, 12, 13))
+    assert resolve_preset_range("30D", min_d, max_d) == (date(2026, 12, 7), date(2026, 12, 13))
+    assert resolve_preset_range("All", min_d, max_d) == (date(2026, 12, 7), date(2026, 12, 13))
+
+
+def test_find_missing_dates_detects_gaps():
+    df = prepare_dataframe(pd.DataFrame([
+        _make_record(pr_number=1, merged_at="2026-12-13T10:00:00Z"),
+        _make_record(pr_number=2, merged_at="2026-12-17T08:00:00Z"),
+    ]))
+    assert find_missing_dates(df, date(2026, 12, 13), date(2026, 12, 17)) == [
+        date(2026, 12, 14),
+        date(2026, 12, 15),
+        date(2026, 12, 16),
+    ]
+    assert find_missing_dates(df, date(2026, 12, 13), date(2026, 12, 13)) == []

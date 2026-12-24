@@ -1,22 +1,23 @@
 """Task 6 - CLI entry point running extract -> transform -> report.
 
-Provides one command to orchestrate all three batch pipeline stages in order:
-    python main.py --repo home-assistant/core --days 7
+Run interactively (prompts for repo, 1-30 day window, and dashboard launch):
+    python main.py
 
-Use --skip-extract, --skip-transform, or --skip-report to re-run only part of
-the pipeline against files that are already saved on disk.
+Or pass explicit flags for scripted / non-interactive runs:
+    python main.py --repo home-assistant/core --days 7
 """
 
 # --- Built-in Python library imports ---
 import argparse                                           # Parses and validates CLI flags like --repo and --days
 import logging                                            # Writes timestamped INFO/ERROR logs across all stages
+import subprocess                                         # Launches Streamlit using the active .venv interpreter
+import sys                                                # Detects interactive terminals (isatty) and active Python
 from datetime import date, datetime, timedelta, timezone  # Handles inclusive UTC date-range math
 from pathlib import Path                                  # Builds cross-platform paths cleanly (Windows/Mac/Linux)
+from typing import Callable
 
 # --- Project pipeline stage imports ---
-# Importing the runner functions directly lets main.py pass consistent paths
-# between stages and lets tests swap in fake runners without calling GitHub.
-from src.extract import run_extract
+from src.extract import DEFAULT_DAYS, MAX_WINDOW_DAYS, run_extract, validate_date_range
 from src.report import run_report
 from src.transform import run_transform
 from src.utils import read_json, setup_logging
@@ -24,13 +25,18 @@ from src.utils import read_json, setup_logging
 # Logger tagged with this module's name so log lines show they came from `main`.
 log = logging.getLogger(__name__)
 
+APP_PATH = Path(__file__).resolve().parent / "src" / "app.py"
+DEFAULT_REPO = "home-assistant/core"
+
+
+def _is_valid_repo(repo: str) -> bool:
+    """Return True if repo matches `owner/repo` with no whitespace."""
+    parts = repo.split("/")
+    return len(parts) == 2 and all(part and not any(ch.isspace() for ch in part) for part in parts)
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse and validate command-line flags for the full compliance pipeline.
-
-    Accepts an optional `argv` list so unit tests can pass fake CLI arguments
-    without touching sys.argv.
-    """
+    """Parse and validate command-line flags for the full compliance pipeline."""
     parser = argparse.ArgumentParser(
         description="Run the PR compliance pipeline: extract -> transform -> report."
     )
@@ -38,29 +44,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # --- Repository & date window flags ---
     parser.add_argument(
         "--repo",
-        default="home-assistant/core",
-        help="GitHub repository in owner/repo format (default: home-assistant/core).",
+        default=DEFAULT_REPO,
+        help=f"GitHub repository in owner/repo format (default: {DEFAULT_REPO}).",
     )
     parser.add_argument(
         "--days",
         type=int,
-        default=7,
-        help="Number of days back to extract, including --end (default: 7).",
+        default=DEFAULT_DAYS,
+        help=f"Number of days back to extract, including --end (default: {DEFAULT_DAYS}, max: {MAX_WINDOW_DAYS}).",
     )
     parser.add_argument(
         "--start",
-        type=date.fromisoformat,   # Automatically rejects strings not formatted as YYYY-MM-DD
-        help="First merge date in YYYY-MM-DD format (overrides --days).",
+        type=date.fromisoformat,
+        help=f"First merge date in YYYY-MM-DD format (overrides --days; max span {MAX_WINDOW_DAYS} days).",
     )
     parser.add_argument(
         "--end",
-        type=date.fromisoformat,   # Automatically rejects strings not formatted as YYYY-MM-DD
+        type=date.fromisoformat,
         help="Last merge date in YYYY-MM-DD format (default: today UTC).",
     )
 
     # --- Folder path flags ---
-    # Named explicitly (--raw-dir, --data-dir, --report-dir) to avoid ambiguity,
-    # since extract.py and transform.py both call their output flag `--out`.
     parser.add_argument(
         "--raw-dir",
         default="data/raw",
@@ -77,7 +81,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Folder for compliance_chart.png and summary.md (default: reports).",
     )
 
-    # --- Extract behavior flags (passed straight through to run_extract) ---
+    # --- Extract behavior flags ---
     parser.add_argument(
         "--chunk-days",
         type=int,
@@ -91,11 +95,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--refresh",
-        action="store_true",       # Flag defaults to False; becomes True only when passed
+        action="store_true",
         help="Re-download PRs during extract even if already cached.",
     )
 
-    # --- Stage skip flags (can be combined freely except all three at once) ---
+    # --- Stage skip flags ---
     parser.add_argument(
         "--skip-extract",
         action="store_true",
@@ -112,24 +116,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip CSV/Parquet export, chart generation, and summary.md.",
     )
 
+    # --- Interactive / dashboard flags ---
+    parser.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help="Disable interactive setup and dashboard approval prompts.",
+    )
+    parser.add_argument(
+        "--launch-dashboard",
+        action="store_true",
+        help="Launch the Streamlit dashboard automatically after the pipeline finishes.",
+    )
+
     args = parser.parse_args(argv)
 
-    # --- Up-front argument validation (exits with standard CLI code 2 on error) ---
-    # Require exactly one slash with non-empty, whitespace-free owner and repo names.
-    parts = args.repo.split("/")
-    if len(parts) != 2 or not all(part and not any(ch.isspace() for ch in part) for part in parts):
-        parser.error("--repo must be in owner/repo format (for example: home-assistant/core).")
-    if args.days < 1:
-        parser.error("--days must be at least 1.")
+    # --- Up-front argument validation (exit code 2 on error) ---
+    if not _is_valid_repo(args.repo):
+        parser.error(f"--repo must be in owner/repo format (for example: {DEFAULT_REPO}).")
+    if args.days < 1 or args.days > MAX_WINDOW_DAYS:
+        parser.error(f"--days must be between 1 and {MAX_WINDOW_DAYS}.")
     if args.chunk_days < 1:
         parser.error("--chunk-days must be at least 1.")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1.")
-    # Catch reversed dates right away when both --start and --end are supplied.
-    # (If only --start is passed, resolve_date_range() checks it against today UTC.)
-    if args.start and args.end and args.start > args.end:
-        parser.error("--start cannot be after --end.")
-    # Block running with every stage turned off so the CLI never silently does nothing.
+    if args.start and args.end:
+        try:
+            validate_date_range(args.start, args.end)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.skip_extract and args.skip_transform and args.skip_report:
         parser.error("Nothing to do: cannot skip extract, transform, and report together.")
 
@@ -137,25 +151,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_date_range(args: argparse.Namespace, today: date | None = None) -> tuple[date, date]:
-    """Compute inclusive (start, end) merge dates using UTC today by default.
-
-    `today` is optional and exists strictly so unit tests can pin the clock
-    instead of depending on whatever date pytest runs.
-    """
+    """Compute inclusive (start, end) merge dates using UTC today by default."""
     end = args.end or today or datetime.now(timezone.utc).date()
-    # Subtract (days - 1) so the range is inclusive of both endpoints (e.g., 1 day -> today..today).
     start = args.start or (end - timedelta(days=args.days - 1))
-    # Catches the case where --start is in the future relative to the default UTC end date.
-    if start > end:
-        raise ValueError(f"Start date ({start}) cannot be after end date ({end}).")
+    validate_date_range(start, end)
     return start, end
 
 
 def build_paths(repo: str, raw_dir: str, data_dir: str, report_dir: str) -> dict[str, Path]:
     """Derive consistent file and folder paths matching extract, transform, and report."""
-    # Match extract.py's folder naming convention ("owner/repo" -> "owner__repo") so
-    # transform and report always point at the exact repo being run instead of transform's
-    # hardcoded default for home-assistant/core.
     repo_dir = Path(raw_dir) / repo.replace("/", "__")
     return {
         "repo_dir": repo_dir,
@@ -184,13 +188,159 @@ def read_manifest_window(manifest_path: Path) -> tuple[date, date] | None:
         return None
 
 
+def _prompt_custom_dates(input_fn: Callable[[str], str]) -> tuple[date, date]:
+    """Loop until the user enters a valid inclusive YYYY-MM-DD range within MAX_WINDOW_DAYS."""
+    while True:
+        raw_start = input_fn("  Start date (YYYY-MM-DD UTC): ").strip()
+        raw_end = input_fn("  End date   (YYYY-MM-DD UTC): ").strip()
+        try:
+            start = date.fromisoformat(raw_start)
+            end = date.fromisoformat(raw_end)
+            validate_date_range(start, end)
+            return start, end
+        except ValueError as exc:
+            print(f"  Invalid range: {exc}. Please try again.")
+
+
+def prompt_for_run_options(
+    args: argparse.Namespace,
+    input_fn: Callable[[str], str] = input,
+    today: date | None = None,
+) -> argparse.Namespace | None:
+    """Interactively collect repo, mode, and 1-30 day window; return None if cancelled."""
+    print("\n=== PR Compliance Pipeline Setup ===")
+    try:
+        # 1. Repository
+        while True:
+            repo_input = input_fn(f"Repository [{args.repo}]: ").strip()
+            candidate = repo_input or args.repo
+            if _is_valid_repo(candidate):
+                args.repo = candidate
+                break
+            print(f"  Please use owner/repo format (for example: {DEFAULT_REPO}).")
+
+        # 2. Mode
+        print("\nRun mode:")
+        print("  [1] Pull from GitHub + Analyze (default)")
+        print("  [2] Offline only (reuse cached PR files)")
+        while True:
+            mode_choice = input_fn("Choose mode [1]: ").strip() or "1"
+            if mode_choice == "1":
+                args.skip_extract = False
+                break
+            if mode_choice == "2":
+                args.skip_extract = True
+                break
+            print("  Enter 1 or 2.")
+
+        # 3. Date window
+        if args.skip_extract:
+            print("\nOffline date window:")
+            print("  [1] Use saved manifest.json window (default)")
+            print(f"  [2] Custom start/end dates (max {MAX_WINDOW_DAYS} days)")
+            while True:
+                off_choice = input_fn("Choose window [1]: ").strip() or "1"
+                if off_choice == "1":
+                    args.start = None
+                    args.end = None
+                    return args
+                if off_choice == "2":
+                    args.start, args.end = _prompt_custom_dates(input_fn)
+                    return args
+                print("  Enter 1 or 2.")
+
+        print(f"\nDate window to download (max {MAX_WINDOW_DAYS} days, inclusive UTC):")
+        print(f"  [1] Last {DEFAULT_DAYS} days (default)")
+        print("  [2] Last 1 day (24h)")
+        print("  [3] Last 14 days")
+        print(f"  [4] Last {MAX_WINDOW_DAYS} days")
+        print(f"  [5] Custom number of days (1-{MAX_WINDOW_DAYS})")
+        print(f"  [6] Custom start/end dates (YYYY-MM-DD, max {MAX_WINDOW_DAYS} days)")
+        preset_days = {"1": 7, "2": 1, "3": 14, "4": 30}
+
+        while True:
+            choice = input_fn("Choose window [1]: ").strip() or "1"
+            if choice in preset_days:
+                args.days = preset_days[choice]
+                args.start = None
+                args.end = None
+                break
+            if choice == "5":
+                raw_days = input_fn(f"  Enter days (1-{MAX_WINDOW_DAYS}): ").strip()
+                try:
+                    n = int(raw_days)
+                    if 1 <= n <= MAX_WINDOW_DAYS:
+                        args.days = n
+                        args.start = None
+                        args.end = None
+                        break
+                except ValueError:
+                    pass
+                print(f"  Please enter a whole number from 1 to {MAX_WINDOW_DAYS}.")
+                continue
+            if choice == "6":
+                args.start, args.end = _prompt_custom_dates(input_fn)
+                break
+            print("  Enter a choice from 1 to 6.")
+
+        start, end = resolve_date_range(args, today=today)
+        span_days = (end - start).days + 1
+        if span_days > DEFAULT_DAYS:
+            print(
+                f"\nNote: {span_days}-day window selected ({start} to {end}). "
+                "Already-cached PRs are skipped automatically."
+            )
+            if args.repo == DEFAULT_REPO:
+                est_prs = span_days * 87
+                est_calls = est_prs * 4
+                print(
+                    f"  For {DEFAULT_REPO} (~87 PRs/day, ~4 API calls/PR), a cold pull is "
+                    f"roughly ~{est_prs:,} PRs / ~{est_calls:,} API calls (GitHub quota: 5,000/hr)."
+                )
+            else:
+                print(
+                    "  GitHub's authenticated REST quota is 5,000 requests/hr; "
+                    "smaller business repos typically finish quickly."
+                )
+            confirm = input_fn("Proceed? [Y/n]: ").strip().lower()
+            if confirm in {"n", "no"}:
+                print("Cancelled.")
+                return None
+
+        return args
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.")
+        return None
+
+
+def prompt_launch_dashboard(input_fn: Callable[[str], str] = input) -> bool:
+    """Ask the user whether to start the Streamlit dashboard."""
+    try:
+        reply = input_fn("\nLaunch Streamlit dashboard now? [Y/n]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return reply not in {"n", "no"}
+
+
+def launch_dashboard(app_path: Path = APP_PATH) -> int:
+    """Start the Streamlit dashboard using the currently active Python interpreter."""
+    log.info("Launching Streamlit dashboard: %s", app_path)
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-m", "streamlit", "run", str(app_path)],
+            check=False,
+        )
+        return completed.returncode
+    except KeyboardInterrupt:
+        return 0
+
+
 def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
     """Execute the selected pipeline stages in order and return stage summaries."""
     paths = build_paths(args.repo, args.raw_dir, args.data_dir, args.report_dir)
     manifest_path = paths["manifest_path"]
     manifest_window: tuple[date, date] | None = None
     window: tuple[date, date] | None = None
-    # Collect each stage's result so callers and main() can log a final summary.
     summary: dict = {
         "repo": args.repo,
         "extract": None,
@@ -198,7 +348,7 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
         "report": None,
     }
 
-    # --- Stage 1: Extract (calls GitHub API; skipped when --skip-extract is set) ---
+    # --- Stage 1: Extract ---
     if not args.skip_extract:
         window = resolve_date_range(args, today=today)
         start, end = window
@@ -222,19 +372,15 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
         )
     else:
         log.info("Stage 1/3 - Extract: skipped")
-        # When skipping extract, use explicit --start/--end if supplied; otherwise reuse
-        # the saved manifest window so --days's default of 7 never hijacks offline runs.
         manifest_window = read_manifest_window(manifest_path)
         if args.start is not None or args.end is not None:
             window = resolve_date_range(args, today=today)
         elif manifest_window is not None:
             window = manifest_window
 
-    # --- Stage 2: Transform (offline; converts raw pr_*.json files into compliance records) ---
+    # --- Stage 2: Transform ---
     if not args.skip_transform:
         prs_dir = paths["prs_dir"]
-        # Guard before calling run_transform(): otherwise an empty/missing folder would
-        # make transform overwrite pr_compliance.json with an empty list [].
         if not prs_dir.exists() or not any(prs_dir.glob("pr_*.json")):
             raise FileNotFoundError(
                 f"No raw PR files found in '{prs_dir}'. Run without --skip-extract first."
@@ -260,15 +406,13 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
     else:
         log.info("Stage 2/3 - Transform: skipped")
 
-    # --- Stage 3: Report (exports CSV, Parquet, PNG chart, and summary.md) ---
+    # --- Stage 3: Report ---
     if not args.skip_report:
         processed_json = paths["processed_json"]
-        # Fail clearly before calling run_report() if pr_compliance.json hasn't been created yet.
         if not processed_json.exists():
             raise FileNotFoundError(
                 f"Processed file not found at '{processed_json}'. Run without --skip-transform first."
             )
-        # Attach manifest stats only when they describe the same window being reported.
         if not manifest_path.exists():
             manifest_arg = None
         elif args.skip_extract and (manifest_window is None or window != manifest_window):
@@ -299,36 +443,43 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `python main.py`; returns a shell exit code (0, 1, or 2)."""
-    # parse_args() exits with code 2 on bad CLI flags.
+    effective_argv = sys.argv[1:] if argv is None else argv
     args = parse_args(argv)
+    interactive = (len(effective_argv) == 0) and (not args.no_prompt) and sys.stdin.isatty()
+
+    if interactive:
+        updated = prompt_for_run_options(args)
+        if updated is None:
+            return 0
+        args = updated
+
     setup_logging()
 
     try:
         summary = run_pipeline(args)
     except (FileNotFoundError, ValueError) as exc:
-        # Turn expected missing-file or bad-date errors into a clean log line + exit code 1.
-        # Unexpected bugs (e.g., bad token or HTTP 401) still raise loudly with a traceback.
         log.error("%s", exc)
         return 1
 
-    # Print final headline numbers when report ran and returned the expected keys;
-    # otherwise fall back to a generic completion line. The Streamlit dashboard stays
-    # separate because it is a long-running web server, not a batch job.
     rep = summary["report"]
     if isinstance(rep, dict) and {"compliant_prs", "total_prs", "compliance_rate"}.issubset(rep):
         log.info(
-            "Pipeline finished: %d/%d compliant (%.1f%%). Launch dashboard with: "
-            "python -m streamlit run src/app.py",
+            "Pipeline finished: %d/%d compliant (%.1f%%).",
             rep["compliant_prs"],
             rep["total_prs"],
             rep["compliance_rate"],
         )
     else:
-        log.info("Pipeline finished. Launch dashboard with: python -m streamlit run src/app.py")
+        log.info("Pipeline finished.")
+
+    if args.launch_dashboard:
+        return launch_dashboard()
+    if interactive and prompt_launch_dashboard():
+        return launch_dashboard()
+
+    log.info("Launch dashboard anytime with: python -m streamlit run src/app.py")
     return 0
 
 
-# Only run main() when executed directly (`python main.py`), NOT when imported by pytest.
-# Passing the returned int to SystemExit exposes exit codes (0/1/2) to terminals and schedulers.
 if __name__ == "__main__":
     raise SystemExit(main())
