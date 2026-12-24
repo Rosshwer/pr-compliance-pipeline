@@ -1,5 +1,16 @@
 """Offline unit tests for Task 3 (src/transform.py) — one test per edge case."""
-from src.transform import evaluate_checks, evaluate_reviews, is_bot, transform_pr
+from datetime import date
+
+import pytest
+
+from src.transform import (
+    evaluate_checks,
+    evaluate_reviews,
+    is_bot,
+    run_transform,
+    transform_pr,
+)
+from src.utils import write_json
 
 
 def make_bundle(
@@ -246,3 +257,39 @@ def test_missing_author_or_merger_not_flagged_as_self_merge():
     # Missing author, known merged_by -> not flagged as self-merge
     bundle_no_author = make_bundle(author=None, merged_by="bob", reviews=[])
     assert evaluate_reviews(bundle_no_author["pr"], bundle_no_author["reviews"])["self_merged_without_review"] is False
+
+
+def test_run_transform_filters_by_inclusive_utc_date_window(tmp_path):
+    raw_dir = tmp_path / "raw"
+    out_path = tmp_path / "out.json"
+    cases = [
+        (1, "2026-12-06T23:59:59Z"),       # Before start -> excluded
+        (2, "2026-12-07T00:00:00Z"),       # Exact start -> included
+        (3, "2026-12-13T23:59:59Z"),       # Exact end -> included
+        (4, "2026-12-14T00:00:00Z"),       # After end -> excluded
+        (5, "2026-12-14T00:30:00+02:00"),  # 2026-12-13T22:30:00Z in UTC -> included
+    ]
+    for number, merged_at in cases:
+        bundle = make_bundle(number=number, merged_at=merged_at)
+        write_json(raw_dir / f"pr_{number}.json", bundle)
+
+    filtered = run_transform(
+        raw_dir=str(raw_dir),
+        out_path=str(out_path),
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 13),
+    )
+    assert [r["pr_number"] for r in filtered] == [2, 3, 5]
+
+    unfiltered = run_transform(raw_dir=str(raw_dir), out_path=str(out_path))
+    assert [r["pr_number"] for r in unfiltered] == [1, 2, 3, 4, 5]
+
+
+def test_run_transform_rejects_reversed_dates(tmp_path):
+    with pytest.raises(ValueError, match="cannot be after"):
+        run_transform(
+            raw_dir=str(tmp_path / "raw"),
+            out_path=str(tmp_path / "out.json"),
+            start=date(2026, 12, 14),
+            end=date(2026, 12, 13),
+        )
