@@ -32,9 +32,11 @@ def test_parse_args_defaults():
         ["--repo", "owner/"],
         ["--repo", "owner/my repo"],
         ["--days", "0"],
+        ["--days", "31"],
         ["--chunk-days", "0"],
         ["--limit", "0"],
         ["--start", "2026-12-15", "--end", "2026-12-12"],
+        ["--start", "2026-11-01", "--end", "2026-12-05"],
         ["--skip-extract", "--skip-transform", "--skip-report"],
     ],
 )
@@ -281,3 +283,86 @@ def test_skip_extract_explicit_dates_override_and_drop_mismatched_manifest(tmp_p
     assert mock_transform.call_args.kwargs["start"] == date(2026, 12, 17)
     assert mock_transform.call_args.kwargs["end"] == date(2026, 12, 23)
     assert mock_report.call_args.kwargs["manifest_path"] is None
+
+
+def test_resolve_date_range_accepts_30_days_and_rejects_31():
+    args_30 = main.parse_args(["--days", "30"])
+    assert main.resolve_date_range(args_30, today=date(2026, 12, 30)) == (
+        date(2026, 12, 1),
+        date(2026, 12, 30),
+    )
+
+    args_too_wide = main.parse_args(["--start", "2026-11-20"])
+    with pytest.raises(ValueError, match="30-day maximum"):
+        main.resolve_date_range(args_too_wide, today=date(2026, 12, 30))
+
+
+def test_prompt_for_run_options_defaults_and_custom_validation():
+    # Pressing Enter everywhere selects home-assistant/core, pull mode, 7 days
+    answers_default = iter(["", "", ""])
+    res = main.prompt_for_run_options(main.parse_args([]), input_fn=lambda _: next(answers_default))
+    assert res is not None
+    assert res.repo == "home-assistant/core"
+    assert res.skip_extract is False
+    assert res.days == 7
+
+    # Invalid repo, custom days out of range (45 -> loops back to window menu),
+    # then choose "5" again, valid 12 days + confirm
+    answers_custom = iter(["badrepo", "org/app", "1", "5", "45", "5", "12", "y"])
+    res_custom = main.prompt_for_run_options(
+        main.parse_args([]),
+        input_fn=lambda _: next(answers_custom),
+        today=date(2026, 12, 24),
+    )
+    assert res_custom is not None
+    assert res_custom.repo == "org/app"
+    assert res_custom.days == 12
+
+    # Cancelling at the >7-day confirmation prompt returns None
+    answers_cancel = iter(["", "1", "4", "n"])
+    assert main.prompt_for_run_options(
+        main.parse_args([]),
+        input_fn=lambda _: next(answers_cancel),
+        today=date(2026, 12, 24),
+    ) is None
+
+
+def test_prompt_for_run_options_offline_manifest_default():
+    answers = iter(["", "2", "1"])
+    res = main.prompt_for_run_options(main.parse_args([]), input_fn=lambda _: next(answers))
+    assert res is not None
+    assert res.skip_extract is True
+    assert res.start is None
+    assert res.end is None
+
+
+def test_prompt_launch_dashboard():
+    assert main.prompt_launch_dashboard(input_fn=lambda _: "") is True
+    assert main.prompt_launch_dashboard(input_fn=lambda _: "y") is True
+    assert main.prompt_launch_dashboard(input_fn=lambda _: "n") is False
+
+
+def test_main_launch_dashboard_flag_invokes_launcher(tmp_path):
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir(parents=True)
+    (proc_dir / "pr_compliance.json").write_text("[{}]", encoding="utf-8")
+
+    with (
+        patch.object(
+            main,
+            "run_report",
+            return_value={"total_prs": 1, "compliant_prs": 1, "compliance_rate": 100.0},
+        ),
+        patch.object(main, "launch_dashboard", return_value=0) as mock_launch,
+    ):
+        rc = main.main([
+            "--skip-extract",
+            "--skip-transform",
+            "--launch-dashboard",
+            "--raw-dir", str(tmp_path / "raw"),
+            "--data-dir", str(proc_dir),
+            "--report-dir", str(tmp_path / "rep"),
+        ])
+
+    assert rc == 0
+    mock_launch.assert_called_once()

@@ -1,6 +1,6 @@
 """Task 5 - Interactive Streamlit PR compliance dashboard."""
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 import sys
 
@@ -24,6 +24,7 @@ DEFAULT_MANIFEST_PATH = Path("data/raw/home-assistant__core/manifest.json")
 PASS_COLOR = "#2e8b57"
 FAIL_COLOR = "#c94c4c"
 STATUS_OPTIONS = ["All", "Compliant", "Non-compliant", "Failed Review", "Failed Checks"]
+PRESET_DAYS_MAP = {"1D": 1, "7D": 7, "14D": 14, "30D": 30}
 
 
 def load_compliance_data(
@@ -63,6 +64,51 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         for _, row in out.iterrows()
     ]
     return out
+
+
+def build_day_presets(min_date: date, max_date: date) -> tuple[list[str], str, list[str], int]:
+    """Build quick-filter preset options scoped to the loaded UTC date span.
+
+    Returns (options, default_option, unavailable_labels, loaded_span_days).
+    """
+    span_days = (max_date - min_date).days + 1
+    unavailable = [label for label, days in PRESET_DAYS_MAP.items() if days > span_days]
+
+    if span_days == 1:
+        return ["1D", "Custom"], "1D", unavailable, span_days
+
+    if span_days in (7, 14, 30):
+        available = [label for label, days in PRESET_DAYS_MAP.items() if days <= span_days]
+        return available + ["Custom"], f"{span_days}D", unavailable, span_days
+
+    available = [label for label, days in PRESET_DAYS_MAP.items() if days < span_days]
+    return ["All"] + available + ["Custom"], "All", unavailable, span_days
+
+
+def resolve_preset_range(preset: str, min_date: date, max_date: date) -> tuple[date, date]:
+    """Convert a preset label into an inclusive (start, end) date range within bounds."""
+    if preset == "All":
+        return min_date, max_date
+    days = PRESET_DAYS_MAP.get(preset)
+    if days is None:
+        return min_date, max_date
+    start = max(min_date, max_date - timedelta(days=days - 1))
+    return start, max_date
+
+
+def find_missing_dates(df: pd.DataFrame, start_date: date, end_date: date) -> list[date]:
+    """Return sorted UTC calendar dates inside start_date..end_date with zero merged PRs."""
+    if start_date > end_date:
+        return []
+    work = df if "merged_dt" in df.columns else prepare_dataframe(df)
+    present = set(work["merged_dt"].dropna().dt.date.tolist()) if not work.empty else set()
+    missing = []
+    cur = start_date
+    while cur <= end_date:
+        if cur not in present:
+            missing.append(cur)
+        cur += timedelta(days=1)
+    return missing
 
 
 def filter_prs(
@@ -177,7 +223,6 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
     """Build long-format stacked bar data using Task 4's auto-selected UTC buckets."""
     merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601")
     bucket_info = _choose_time_bucket(merged_ts)
-    # Altair renders `\n` poorly in categorical tick labels, so format on one line.
     label_fmt = bucket_info["label_fmt"].replace("\n", " ")
 
     bucket_df = pd.DataFrame({
@@ -388,14 +433,25 @@ def _make_control_chart(control_df: pd.DataFrame) -> alt.Chart:
     )
 
 
+def _file_mtime(path: Path) -> int:
+    return path.stat().st_mtime_ns if path.exists() else 0
+
+
 @st.cache_data(show_spinner=False)
-def _cached_load_prepared(parquet_path_str: str, json_fallback_str: str) -> pd.DataFrame:
+def _cached_load_prepared(
+    parquet_path_str: str,
+    json_fallback_str: str,
+    parquet_mtime: int,
+    json_mtime: int,
+) -> pd.DataFrame:
+    _ = (parquet_mtime, json_mtime)  # busts cache when pipeline writes fresh outputs
     raw_df = load_compliance_data(Path(parquet_path_str), Path(json_fallback_str))
     return prepare_dataframe(raw_df)
 
 
 @st.cache_data(show_spinner=False)
-def _cached_load_manifest(manifest_path_str: str) -> dict | None:
+def _cached_load_manifest(manifest_path_str: str, manifest_mtime: int) -> dict | None:
+    _ = manifest_mtime
     return load_manifest(Path(manifest_path_str))
 
 
@@ -408,20 +464,23 @@ def main() -> None:
     )
 
     try:
-        df = _cached_load_prepared(str(DEFAULT_PARQUET_PATH), str(DEFAULT_JSON_FALLBACK_PATH))
+        df = _cached_load_prepared(
+            str(DEFAULT_PARQUET_PATH),
+            str(DEFAULT_JSON_FALLBACK_PATH),
+            _file_mtime(DEFAULT_PARQUET_PATH),
+            _file_mtime(DEFAULT_JSON_FALLBACK_PATH),
+        )
     except FileNotFoundError as exc:
         st.error(str(exc))
         st.info(
             "Run the pipeline first:\n\n"
             "```powershell\n"
-            "python -m src.extract --repo home-assistant/core --start 2026-12-12 --end 2026-12-13\n"
-            "python -m src.transform\n"
-            "python -m src.report\n"
+            "python main.py\n"
             "```"
         )
         st.stop()
 
-    manifest = _cached_load_manifest(str(DEFAULT_MANIFEST_PATH))
+    manifest = _cached_load_manifest(str(DEFAULT_MANIFEST_PATH), _file_mtime(DEFAULT_MANIFEST_PATH))
     repo_name = (manifest or {}).get("repo") or "home-assistant/core"
 
     if df.empty:
@@ -432,11 +491,47 @@ def main() -> None:
     st.sidebar.header("Filters")
     min_date = df["merged_dt"].min().date()
     max_date = df["merged_dt"].max().date()
+    preset_options, default_preset, unavailable_presets, loaded_span_days = build_day_presets(
+        min_date, max_date
+    )
+
+    bounds = (min_date, max_date)
+    if st.session_state.get("_loaded_bounds") != bounds:
+        st.session_state["_loaded_bounds"] = bounds
+        st.session_state["window_preset"] = default_preset
+        st.session_state["date_range_input"] = bounds
+    elif st.session_state.get("window_preset") not in preset_options:
+        st.session_state["window_preset"] = default_preset
+
+    def _on_preset_change() -> None:
+        chosen = st.session_state.get("window_preset")
+        if chosen and chosen != "Custom":
+            st.session_state["date_range_input"] = resolve_preset_range(chosen, min_date, max_date)
+
+    def _on_date_input_change() -> None:
+        st.session_state["window_preset"] = "Custom"
+
+    st.sidebar.segmented_control(
+        "Quick range (UTC)",
+        options=preset_options,
+        required=True,
+        key="window_preset",
+        width="stretch",
+        on_change=_on_preset_change,
+    )
+    if unavailable_presets:
+        day_word = "day" if loaded_span_days == 1 else "days"
+        st.sidebar.caption(
+            f"Loaded window: **{loaded_span_days} {day_word}** ({min_date} to {max_date}). "
+            f"Re-run `main.py` with more days (max 30) to unlock: {', '.join(unavailable_presets)}."
+        )
+
     picked_dates = st.sidebar.date_input(
         "Merge date range (UTC)",
-        value=(min_date, max_date),
         min_value=min_date,
         max_value=max_date,
+        key="date_range_input",
+        on_change=_on_date_input_change,
     )
     if isinstance(picked_dates, tuple):
         if len(picked_dates) == 2:
@@ -474,6 +569,17 @@ def main() -> None:
     span_end = df["merged_dt"].max().strftime("%Y-%m-%d %H:%M UTC")
     st.title("PR Compliance Audit Dashboard")
     st.caption(f"Repository: `{repo_name}`  |  Full window: {span_start} to {span_end} ({len(df)} merged PRs)")
+
+    # Warn if any calendar day inside the selected range has zero PRs in the loaded dataset
+    missing_days = find_missing_dates(df, date_range[0], date_range[1])
+    if missing_days:
+        preview = ", ".join(d.isoformat() for d in missing_days[:7])
+        extra = f" (+{len(missing_days) - 7} more)" if len(missing_days) > 7 else ""
+        st.warning(
+            f"No merged PRs present in the loaded dataset for {len(missing_days)} day(s) "
+            f"inside the selected range: {preview}{extra}. "
+            "This may indicate quiet UTC days or an uncached gap."
+        )
 
     if filtered_df.empty:
         st.info("No merged PRs match the current filters. Try widening the date range or clearing filters.")
@@ -613,18 +719,33 @@ def main() -> None:
             f"* **Conservative check scope:** Branch-protection rules were inaccessible (HTTP 403) without admin access, so all reported check runs and external commit statuses are evaluated rather than only required checks."
         )
         if manifest:
-            failures_count = len(manifest.get("failures") or [])
-            st.markdown(
-                f"* **Extract window (manifest):** {manifest.get('start', 'n/a')} to {manifest.get('end', 'n/a')}\n"
-                f"* **PRs found / fetched / cached:** {manifest.get('prs_found', 'n/a')} found — "
-                f"{manifest.get('prs_fetched_this_run', 'n/a')} fetched this run, "
-                f"{manifest.get('prs_skipped_already_saved', 'n/a')} skipped (already saved)\n"
-                f"* **Extract failures:** {failures_count}\n"
-                f"* **API calls (latest run):** {manifest.get('api_calls_this_run', 'n/a')} "
-                "(counts only PRs fetched in the latest run, not cached PRs)\n"
-                f"* **Rate-limit waits (latest run):** {manifest.get('rate_limit_waits', 'n/a')}\n"
-                f"* **Extract finished at:** `{manifest.get('finished_at', 'n/a')}`"
+            m_start = manifest.get("start")
+            m_end = manifest.get("end")
+            manifest_matches = (
+                m_start is not None
+                and m_end is not None
+                and m_start <= min_date.isoformat()
+                and m_end >= max_date.isoformat()
             )
+            if manifest_matches:
+                failures_count = len(manifest.get("failures") or [])
+                st.markdown(
+                    f"* **Extract window (manifest):** {m_start} to {m_end}\n"
+                    f"* **PRs found / fetched / cached:** {manifest.get('prs_found', 'n/a')} found — "
+                    f"{manifest.get('prs_fetched_this_run', 'n/a')} fetched this run, "
+                    f"{manifest.get('prs_skipped_already_saved', 'n/a')} skipped (already saved)\n"
+                    f"* **Extract failures:** {failures_count}\n"
+                    f"* **API calls (latest run):** {manifest.get('api_calls_this_run', 'n/a')} "
+                    "(counts only PRs fetched in the latest run, not cached PRs)\n"
+                    f"* **Rate-limit waits (latest run):** {manifest.get('rate_limit_waits', 'n/a')}\n"
+                    f"* **Extract finished at:** `{manifest.get('finished_at', 'n/a')}`"
+                )
+            else:
+                st.markdown(
+                    f"* **Extract manifest window mismatch:** Saved manifest covers `{m_start}` to `{m_end}`, "
+                    f"which does not match this dataset (`{min_date}` to `{max_date}`); "
+                    "API call and failure stats are omitted."
+                )
         else:
             st.markdown(
                 "* **Extract manifest:** Not found (API call, failure, and rate-limit stats omitted)."

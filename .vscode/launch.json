@@ -1,0 +1,75 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "PR Pipeline (Interactive)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "PR Pipeline (Quick Pick -> Dashboard)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.py",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "--repo",
+        "${input:repo}",
+        "--days",
+        "${input:days}",
+        "--no-prompt",
+        "--launch-dashboard"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "PR Pipeline (Offline Only -> Dashboard)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.py",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "--repo",
+        "${input:repo}",
+        "--skip-extract",
+        "--no-prompt",
+        "--launch-dashboard"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Launch Dashboard Only",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "streamlit",
+      "args": [
+        "run",
+        "src/app.py"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ],
+  "inputs": [
+    {
+      "id": "repo",
+      "type": "promptString",
+      "description": "GitHub repository (owner/repo)",
+      "default": "home-assistant/core"
+    },
+    {
+      "id": "days",
+      "type": "pickString",
+      "description": "Inclusive UTC window to pull (max 30 days)",
+      "options": ["7", "1", "14", "30"],
+      "default": "7"
+    }
+  ]
+}
