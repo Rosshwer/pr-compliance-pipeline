@@ -148,11 +148,12 @@ def test_bot_reviewer_ignored_and_bot_author_needs_human():
         "submitted_at": "2026-12-10T11:00:00Z",
         "commit_id": "sha_head",
     }]
-    # Bot-only review fails
+    # Bot-only review fails strict mode
     bundle_bot_only = make_bundle(author="dependabot[bot]", author_type="Bot", reviews=bot_rev)
     rec1 = transform_pr(bundle_bot_only)
     assert rec1["author_is_bot"] is True
     assert rec1["review_passed"] is False
+    assert rec1["bot_approver_count"] == 1
 
     # Bot review + human approval passes
     human_rev = [{
@@ -163,6 +164,58 @@ def test_bot_reviewer_ignored_and_bot_author_needs_human():
     }]
     bundle_with_human = make_bundle(author="dependabot[bot]", author_type="Bot", reviews=bot_rev + human_rev)
     assert transform_pr(bundle_with_human)["review_passed"] is True
+
+
+def test_bot_review_tracking_preserves_strict_verdict():
+    bot_user = {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}
+    revs = [
+        {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
+        {"user": bot_user, "state": "COMMENTED", "submitted_at": "2026-12-10T11:10:00Z", "commit_id": "sha_head"},
+    ]
+    res = evaluate_reviews(make_bundle()["pr"], revs)
+    assert res["review_passed"] is False
+    assert res["approver_count"] == 0
+    assert res["bot_approver_count"] == 1
+    assert res["bot_has_unresolved_changes_requested"] is False
+    assert res["bot_approved_on_older_commit"] is False
+
+
+def test_bot_review_state_transitions_and_cutoffs():
+    bot_user = {"login": "review-bot[bot]", "type": "Bot"}
+
+    # Older commit approval flagged, does not count as valid bot approval
+    res_old = evaluate_reviews(make_bundle(head_sha="sha_head")["pr"], [
+        {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_old"},
+    ])
+    assert res_old["bot_approver_count"] == 0
+    assert res_old["bot_approved_on_older_commit"] is True
+
+    # Dismissed clears earlier bot approval
+    res_dismissed = evaluate_reviews(make_bundle()["pr"], [
+        {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
+        {"user": bot_user, "state": "DISMISSED", "submitted_at": "2026-12-10T11:15:00Z", "commit_id": "sha_head"},
+    ])
+    assert res_dismissed["bot_approver_count"] == 0
+
+    # Latest bot CHANGES_REQUESTED overrides earlier approval
+    res_cr = evaluate_reviews(make_bundle()["pr"], [
+        {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
+        {"user": bot_user, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-10T11:20:00Z", "commit_id": "sha_head"},
+    ])
+    assert res_cr["bot_approver_count"] == 0
+    assert res_cr["bot_has_unresolved_changes_requested"] is True
+
+    # Post-merge bot approval is ignored
+    res_post = evaluate_reviews(make_bundle()["pr"], [
+        {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T12:05:00Z", "commit_id": "sha_head"},
+    ])
+    assert res_post["bot_approver_count"] == 0
+
+    # Bot reviewing its own PR is ignored
+    res_self_bot = evaluate_reviews(make_bundle(author="review-bot[bot]", author_type="Bot")["pr"], [
+        {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
+    ])
+    assert res_self_bot["bot_approver_count"] == 0
 
 
 def test_approval_on_older_commit_flagged_and_fails():

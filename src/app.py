@@ -26,6 +26,26 @@ FAIL_COLOR = "#c94c4c"
 STATUS_OPTIONS = ["All", "Compliant", "Non-compliant", "Failed Review", "Failed Checks"]
 PRESET_DAYS_MAP = {"1D": 1, "7D": 7, "14D": 14, "30D": 30}
 
+POLICY_STRICT = "Strict"
+POLICY_SELF_MERGE = "Allow Self-Merge"
+POLICY_BOT_REVIEWS = "Allow Self-Merge + Bot Reviews"
+STRICTNESS_OPTIONS = [POLICY_STRICT, POLICY_SELF_MERGE, POLICY_BOT_REVIEWS]
+
+STRICTNESS_DESCRIPTIONS = {
+    POLICY_STRICT: (
+        "Default rules: requires ≥1 pre-merge human approval on `head_sha`, "
+        "no unresolved human change requests, and all automated checks passing."
+    ),
+    POLICY_SELF_MERGE: (
+        "Same as Strict, plus allows the PR author to merge their own PR (`merged_by == author`) "
+        "without another human approval. Unresolved human change requests and checks still apply."
+    ),
+    POLICY_BOT_REVIEWS: (
+        "Same as Allow Self-Merge, plus counts pre-merge bot `APPROVED` reviews on `head_sha` "
+        "as valid approvals. Unresolved human change requests and checks still apply."
+    ),
+}
+
 
 def load_compliance_data(
     parquet_path: Path = DEFAULT_PARQUET_PATH,
@@ -64,6 +84,117 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         for _, row in out.iterrows()
     ]
     return out
+
+
+def has_bot_review_data(df: pd.DataFrame) -> bool:
+    """Return True if the dataset includes bot-review tracking columns from transform."""
+    return {"bot_approver_count", "bot_approved_on_older_commit"}.issubset(df.columns)
+
+
+def _policy_failure_reason(row: pd.Series, policy: str) -> str:
+    """Build a plain-English failure reason aligned with the active strictness policy."""
+    if bool(row["compliant"]):
+        return ""
+    if policy == POLICY_STRICT:
+        return _failure_reason(row)
+
+    reasons = []
+    if not bool(row["review_passed"]):
+        rev_notes = []
+        if bool(row["has_unresolved_changes_requested"]):
+            rev_notes.append("unresolved change request")
+        if bool(row["approved_on_older_commit"]):
+            rev_notes.append("approved on older commit only")
+        if (
+            policy == POLICY_BOT_REVIEWS
+            and "bot_approved_on_older_commit" in row.index
+            and pd.notna(row["bot_approved_on_older_commit"])
+            and bool(row["bot_approved_on_older_commit"])
+        ):
+            rev_notes.append("bot approved on older commit only")
+        if not rev_notes:
+            if policy == POLICY_BOT_REVIEWS:
+                rev_notes.append("no qualifying human or bot approval")
+            else:
+                rev_notes.append("no qualifying human approval")
+        reasons.append(f"Review: {', '.join(rev_notes)}")
+
+    if not bool(row["checks_passed"]):
+        check_row = row.copy()
+        check_row["review_passed"] = True
+        reasons.append(_failure_reason(check_row))
+
+    return "; ".join(reasons)
+
+
+def apply_strictness_policy(df: pd.DataFrame, policy: str = POLICY_STRICT) -> pd.DataFrame:
+    """Recompute review_passed, compliant, and failure_reason for the selected policy."""
+    if policy not in STRICTNESS_DESCRIPTIONS:
+        raise ValueError(f"Unknown strictness policy: {policy!r}")
+    if df.empty:
+        return df.copy()
+
+    out = df.copy()
+    if "merged_dt" not in out.columns or "failure_reason" not in out.columns:
+        out = prepare_dataframe(out)
+
+    human_ok = out["approver_count"].fillna(0).astype(int) >= 1
+    no_cr = ~out["has_unresolved_changes_requested"].fillna(False).astype(bool)
+    self_merged = out["self_merged_without_review"].fillna(False).astype(bool)
+    checks_ok = out["checks_passed"].fillna(False).astype(bool)
+
+    if policy == POLICY_STRICT:
+        review_ok = human_ok & no_cr
+    elif policy == POLICY_SELF_MERGE:
+        review_ok = (human_ok | self_merged) & no_cr
+    else:
+        bot_ok = (
+            out["bot_approver_count"].fillna(0).astype(int) >= 1
+            if "bot_approver_count" in out.columns
+            else pd.Series(False, index=out.index)
+        )
+        review_ok = (human_ok | self_merged | bot_ok) & no_cr
+
+    out["review_passed"] = review_ok
+    out["compliant"] = review_ok & checks_ok
+    out["failure_reason"] = [_policy_failure_reason(row, policy) for _, row in out.iterrows()]
+    return out
+
+
+def summarize_policy_impact(df: pd.DataFrame, policy: str) -> dict:
+    """Count how many PRs flipped to review-passing and overall compliant vs Strict."""
+    if df.empty or policy == POLICY_STRICT:
+        return {
+            "review_flipped": 0,
+            "compliant_flipped": 0,
+            "self_merge_overrides": 0,
+            "bot_review_overrides": 0,
+        }
+
+    human_ok = df["approver_count"].fillna(0).astype(int) >= 1
+    no_cr = ~df["has_unresolved_changes_requested"].fillna(False).astype(bool)
+    strict_review = human_ok & no_cr
+    strict_compliant = strict_review & df["checks_passed"].fillna(False).astype(bool)
+
+    self_merged = df["self_merged_without_review"].fillna(False).astype(bool)
+    bot_ok = (
+        df["bot_approver_count"].fillna(0).astype(int) >= 1
+        if "bot_approver_count" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+
+    self_merge_overrides = (~strict_review) & self_merged & no_cr
+    if policy == POLICY_SELF_MERGE:
+        bot_review_overrides = pd.Series(False, index=df.index)
+    else:
+        bot_review_overrides = (~strict_review) & (~self_merged) & bot_ok & no_cr
+
+    return {
+        "review_flipped": int((df["review_passed"].astype(bool) & ~strict_review).sum()),
+        "compliant_flipped": int((df["compliant"].astype(bool) & ~strict_compliant).sum()),
+        "self_merge_overrides": int(self_merge_overrides.sum()),
+        "bot_review_overrides": int(bot_review_overrides.sum()),
+    }
 
 
 def build_day_presets(min_date: date, max_date: date) -> tuple[list[str], str, list[str], int]:
@@ -464,7 +595,7 @@ def main() -> None:
     )
 
     try:
-        df = _cached_load_prepared(
+        base_df = _cached_load_prepared(
             str(DEFAULT_PARQUET_PATH),
             str(DEFAULT_JSON_FALLBACK_PATH),
             _file_mtime(DEFAULT_PARQUET_PATH),
@@ -483,12 +614,23 @@ def main() -> None:
     manifest = _cached_load_manifest(str(DEFAULT_MANIFEST_PATH), _file_mtime(DEFAULT_MANIFEST_PATH))
     repo_name = (manifest or {}).get("repo") or "home-assistant/core"
 
-    if df.empty:
+    if base_df.empty:
         st.warning("The compliance dataset is empty.")
         st.stop()
 
     # --- Sidebar filters ---
     st.sidebar.header("Filters")
+    strictness_policy = st.sidebar.radio(
+        "Compliance strictness",
+        options=STRICTNESS_OPTIONS,
+        index=0,
+        key="strictness_policy",
+    )
+    st.sidebar.caption(STRICTNESS_DESCRIPTIONS[strictness_policy])
+    st.sidebar.divider()
+
+    df = apply_strictness_policy(base_df, strictness_policy)
+
     min_date = df["merged_dt"].min().date()
     max_date = df["merged_dt"].max().date()
     preset_options, default_preset, unavailable_presets, loaded_span_days = build_day_presets(
@@ -568,7 +710,17 @@ def main() -> None:
     span_start = df["merged_dt"].min().strftime("%Y-%m-%d %H:%M UTC")
     span_end = df["merged_dt"].max().strftime("%Y-%m-%d %H:%M UTC")
     st.title("PR Compliance Audit Dashboard")
-    st.caption(f"Repository: `{repo_name}`  |  Full window: {span_start} to {span_end} ({len(df)} merged PRs)")
+    st.caption(
+        f"Repository: `{repo_name}`  |  Full window: {span_start} to {span_end} ({len(df)} merged PRs)"
+        f"  |  Policy: **{strictness_policy}**"
+    )
+
+    if strictness_policy == POLICY_BOT_REVIEWS and not has_bot_review_data(base_df):
+        st.warning(
+            "This processed dataset was generated before bot-review tracking was added. "
+            "Run `python main.py --skip-extract --no-prompt` once (offline, no API calls) "
+            "to load bot approvals from your cached PR files."
+        )
 
     # Warn if any calendar day inside the selected range has zero PRs in the loaded dataset
     missing_days = find_missing_dates(df, date_range[0], date_range[1])
@@ -584,6 +736,20 @@ def main() -> None:
     if filtered_df.empty:
         st.info("No merged PRs match the current filters. Try widening the date range or clearing filters.")
         st.stop()
+
+    impact = summarize_policy_impact(filtered_df, strictness_policy)
+    if strictness_policy != POLICY_STRICT:
+        parts = []
+        if impact["self_merge_overrides"]:
+            parts.append(f"{impact['self_merge_overrides']} self-merge override(s)")
+        if impact["bot_review_overrides"]:
+            parts.append(f"{impact['bot_review_overrides']} bot approval override(s)")
+        detail = f" ({', '.join(parts)})" if parts else ""
+        st.info(
+            f"Active policy: **{strictness_policy}** — flipped **{impact['compliant_flipped']}** PR(s) "
+            f"to compliant and **{impact['review_flipped']}** PR(s) to review-passing "
+            f"vs **Strict**{detail}."
+        )
 
     kpis = compute_kpis(filtered_df)
 
@@ -707,14 +873,18 @@ def main() -> None:
 
     # --- Data Quality & Methodology ---
     with st.expander("Data Quality & Methodology"):
-        dup_prs = int(df["pr_number"].duplicated().sum())
-        missing_merged = int(df["merged_dt"].isna().sum())
-        zero_checks = int(df["no_checks_configured"].astype(bool).sum())
+        dup_prs = int(base_df["pr_number"].duplicated().sum())
+        missing_merged = int(base_df["merged_dt"].isna().sum())
+        zero_checks = int(base_df["no_checks_configured"].astype(bool).sum())
+        bot_cols_status = "available" if has_bot_review_data(base_df) else "not in processed file yet"
         st.markdown(
+            f"* **Active strictness policy:** `{strictness_policy}` — {STRICTNESS_DESCRIPTIONS[strictness_policy]}\n"
+            f"* **Policy progression note:** Bot `CHANGES_REQUESTED` reviews do not retroactively fail PRs that already passed `Strict`, so each level strictly relaxes the previous one.\n"
+            f"* **Bot-review tracking columns:** {bot_cols_status}\n"
             f"* **Duplicate PR rows (full dataset):** {dup_prs}\n"
             f"* **Missing `merged_at` timestamps:** {missing_merged}\n"
             f"* **PRs with zero checks configured:** {zero_checks}\n"
-            f"* **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` count; bots, self-reviews, and plain comments cannot satisfy review approval.\n"
+            f"* **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` count; plain comments and unsubmitted pending drafts cannot satisfy review approval.\n"
             f"* **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.\n"
             f"* **Conservative check scope:** Branch-protection rules were inaccessible (HTTP 403) without admin access, so all reported check runs and external commit statuses are evaluated rather than only required checks."
         )
