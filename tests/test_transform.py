@@ -1,8 +1,12 @@
 """Offline unit tests for Task 3 (src/transform.py) — one test per edge case."""
-from datetime import date
 
+# --- Built-in Python library imports ---
+from datetime import date  # Fixed UTC dates for window-filtering tests
+
+# --- Third-party test runner ---
 import pytest
 
+# --- Module and helpers under test ---
 from src.transform import (
     evaluate_checks,
     evaluate_reviews,
@@ -26,6 +30,7 @@ def make_bundle(
     statuses=None,
 ):
     """Build a minimal fake PR bundle matching extract.py's output format."""
+    # Allow passing None for author/merged_by to simulate deleted GitHub accounts.
     user_obj = None if author is None else {"login": author, "type": author_type}
     merged_by_obj = None if merged_by is None else {"login": merged_by, "type": "User"}
     return {
@@ -46,6 +51,7 @@ def make_bundle(
 
 
 def test_valid_approval_and_passing_checks_is_compliant():
+    """Happy path: pre-merge human approval, passing/skipped checks, and success status."""
     bundle = make_bundle(
         reviews=[{
             "user": {"login": "bob", "type": "User"},
@@ -72,6 +78,7 @@ def test_valid_approval_and_passing_checks_is_compliant():
 
 
 def test_merged_with_no_review_and_self_merge_flag():
+    """Author merging their own PR with zero approvals fails Strict and sets self_merged flag."""
     bundle = make_bundle(author="alice", merged_by="alice", reviews=[])
     res = evaluate_reviews(bundle["pr"], bundle["reviews"])
     assert res["review_passed"] is False
@@ -80,6 +87,7 @@ def test_merged_with_no_review_and_self_merge_flag():
 
 
 def test_reviewer_changed_mind_latest_decisive_state_wins():
+    """A reviewer's newest decisive verdict (APPROVED vs CHANGES_REQUESTED) overwrites earlier ones."""
     # Approved first, then requested changes -> fails
     rev_fail = [
         {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "submitted_at": "2026-12-10T10:30:00Z", "commit_id": "sha_head"},
@@ -100,6 +108,7 @@ def test_reviewer_changed_mind_latest_decisive_state_wins():
 
 
 def test_commented_pending_and_dismissed_reviews():
+    """COMMENTED/PENDING do not overwrite approvals, while DISMISSED clears them."""
     # COMMENTED and PENDING do not overwrite an approval
     revs = [
         {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
@@ -118,6 +127,7 @@ def test_commented_pending_and_dismissed_reviews():
 
 
 def test_post_merge_review_is_ignored():
+    """Approvals submitted after merged_at cannot satisfy the pre-merge review requirement."""
     revs = [{
         "user": {"login": "bob", "type": "User"},
         "state": "APPROVED",
@@ -130,6 +140,7 @@ def test_post_merge_review_is_ignored():
 
 
 def test_author_self_approval_ignored():
+    """PR authors cannot satisfy review requirements by approving their own PR."""
     revs = [{
         "user": {"login": "alice", "type": "User"},
         "state": "APPROVED",
@@ -142,6 +153,7 @@ def test_author_self_approval_ignored():
 
 
 def test_bot_reviewer_ignored_and_bot_author_needs_human():
+    """Bot approvals are tracked separately and still require human approval in Strict mode."""
     bot_rev = [{
         "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"},
         "state": "APPROVED",
@@ -167,6 +179,7 @@ def test_bot_reviewer_ignored_and_bot_author_needs_human():
 
 
 def test_bot_review_tracking_preserves_strict_verdict():
+    """Follow-up bot COMMENTED reviews do not erase an earlier tracked bot approval."""
     bot_user = {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}
     revs = [
         {"user": bot_user, "state": "APPROVED", "submitted_at": "2026-12-10T11:00:00Z", "commit_id": "sha_head"},
@@ -181,6 +194,7 @@ def test_bot_review_tracking_preserves_strict_verdict():
 
 
 def test_bot_review_state_transitions_and_cutoffs():
+    """Verify bot reviews obey stale-SHA, dismissal, change-request, post-merge, and self-review rules."""
     bot_user = {"login": "review-bot[bot]", "type": "Bot"}
 
     # Older commit approval flagged, does not count as valid bot approval
@@ -219,6 +233,7 @@ def test_bot_review_state_transitions_and_cutoffs():
 
 
 def test_approval_on_older_commit_flagged_and_fails():
+    """Approvals on an earlier commit fail and set approved_on_older_commit=True."""
     revs = [{
         "user": {"login": "bob", "type": "User"},
         "state": "APPROVED",
@@ -232,6 +247,7 @@ def test_approval_on_older_commit_flagged_and_fails():
 
 
 def test_no_checks_configured_fails():
+    """PRs with zero check runs and zero commit statuses fail automated checks."""
     res = evaluate_checks(make_bundle()["pr"], check_runs=[], combined_status={"statuses": []})
     assert res["no_checks_configured"] is True
     assert res["total_checks"] == 0
@@ -241,6 +257,7 @@ def test_no_checks_configured_fails():
 
 
 def test_skipped_passes_but_neutral_and_cancelled_fail():
+    """Only completed 'success' and 'skipped' pass; neutral, cancelled, and in-progress fail."""
     runs = [
         {"id": 1, "name": "ok-skip", "status": "completed", "conclusion": "skipped"},
         {"id": 2, "name": "bad-neutral", "status": "completed", "conclusion": "neutral"},
@@ -256,6 +273,7 @@ def test_skipped_passes_but_neutral_and_cancelled_fail():
 
 
 def test_check_reruns_deduplicated_by_highest_id():
+    """Re-run jobs sharing a name keep only the execution with the highest numeric id."""
     runs = [
         {"id": 100, "name": "pytest", "status": "completed", "conclusion": "failure"},
         {"id": 200, "name": "pytest", "status": "completed", "conclusion": "success"},
@@ -270,6 +288,7 @@ def test_check_reruns_deduplicated_by_highest_id():
 
 
 def test_combined_status_pending_or_failure_fails():
+    """Non-success legacy commit statuses (e.g., pending) fail the checks control."""
     runs = [{"id": 1, "name": "pytest", "status": "completed", "conclusion": "success"}]
     statuses = [{"context": "ha-bot", "state": "pending"}]
     res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": statuses})
@@ -280,6 +299,7 @@ def test_combined_status_pending_or_failure_fails():
 
 
 def test_combined_status_missing_context_uses_fallback():
+    """Statuses missing a context name fall back to 'unknown-status' instead of crashing."""
     statuses = [{"state": "failure"}, {"context": None, "state": "error"}]
     res = evaluate_checks(make_bundle()["pr"], [], {"statuses": statuses})
     assert res["failed_checks"] == ["unknown-status", "unknown-status"]
@@ -288,6 +308,7 @@ def test_combined_status_missing_context_uses_fallback():
 
 
 def test_deleted_user_none_does_not_crash():
+    """Deleted GitHub accounts (None) are handled safely across author, merger, and reviewer."""
     bundle = make_bundle(author=None, merged_by=None, reviews=[{
         "user": None,
         "state": "APPROVED",
@@ -303,6 +324,7 @@ def test_deleted_user_none_does_not_crash():
 
 
 def test_missing_author_or_merger_not_flagged_as_self_merge():
+    """Missing author or merged_by never triggers a false-positive self_merged_without_review."""
     # Known author, missing merged_by -> not flagged as self-merge
     bundle_no_merger = make_bundle(author="alice", merged_by=None, reviews=[])
     assert evaluate_reviews(bundle_no_merger["pr"], bundle_no_merger["reviews"])["self_merged_without_review"] is False
@@ -313,6 +335,7 @@ def test_missing_author_or_merger_not_flagged_as_self_merge():
 
 
 def test_run_transform_filters_by_inclusive_utc_date_window(tmp_path):
+    """Verify inclusive UTC boundary checks and timezone offset conversion (+02:00 -> UTC)."""
     raw_dir = tmp_path / "raw"
     out_path = tmp_path / "out.json"
     cases = [
@@ -339,6 +362,7 @@ def test_run_transform_filters_by_inclusive_utc_date_window(tmp_path):
 
 
 def test_run_transform_rejects_reversed_dates(tmp_path):
+    """Passing start > end raises ValueError before reading raw PR files."""
     with pytest.raises(ValueError, match="cannot be after"):
         run_transform(
             raw_dir=str(tmp_path / "raw"),

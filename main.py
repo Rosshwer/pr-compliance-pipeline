@@ -14,7 +14,7 @@ import subprocess                                         # Launches Streamlit u
 import sys                                                # Detects interactive terminals (isatty) and active Python
 from datetime import date, datetime, timedelta, timezone  # Handles inclusive UTC date-range math
 from pathlib import Path                                  # Builds cross-platform paths cleanly (Windows/Mac/Linux)
-from typing import Callable
+from typing import Callable                               # Type hint for injectable input() functions in tests
 
 # --- Project pipeline stage imports ---
 from src.extract import DEFAULT_DAYS, MAX_WINDOW_DAYS, run_extract, validate_date_range
@@ -25,6 +25,7 @@ from src.utils import read_json, setup_logging
 # Logger tagged with this module's name so log lines show they came from `main`.
 log = logging.getLogger(__name__)
 
+# Absolute path to the Streamlit dashboard script (works regardless of current working directory).
 APP_PATH = Path(__file__).resolve().parent / "src" / "app.py"
 DEFAULT_REPO = "home-assistant/core"
 
@@ -32,6 +33,7 @@ DEFAULT_REPO = "home-assistant/core"
 def _is_valid_repo(repo: str) -> bool:
     """Return True if repo matches `owner/repo` with no whitespace."""
     parts = repo.split("/")
+    # Must contain exactly one "/", with non-empty owner and repo names and no spaces/tabs.
     return len(parts) == 2 and all(part and not any(ch.isspace() for ch in part) for part in parts)
 
 
@@ -139,6 +141,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--chunk-days must be at least 1.")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1.")
+    # Check start/end immediately when both flags are passed so invalid spans fail before any API work.
     if args.start and args.end:
         try:
             validate_date_range(args.start, args.end)
@@ -152,7 +155,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def resolve_date_range(args: argparse.Namespace, today: date | None = None) -> tuple[date, date]:
     """Compute inclusive (start, end) merge dates using UTC today by default."""
+    # `today` can be injected by unit tests for deterministic date math.
     end = args.end or today or datetime.now(timezone.utc).date()
+    # Subtract (days - 1) because both start and end are inclusive (e.g., 7 days = today - 6 .. today).
     start = args.start or (end - timedelta(days=args.days - 1))
     validate_date_range(start, end)
     return start, end
@@ -160,6 +165,7 @@ def resolve_date_range(args: argparse.Namespace, today: date | None = None) -> t
 
 def build_paths(repo: str, raw_dir: str, data_dir: str, report_dir: str) -> dict[str, Path]:
     """Derive consistent file and folder paths matching extract, transform, and report."""
+    # Replace "/" with "__" so "owner/repo" becomes a safe flat folder name on Windows and Unix.
     repo_dir = Path(raw_dir) / repo.replace("/", "__")
     return {
         "repo_dir": repo_dir,
@@ -179,6 +185,7 @@ def read_manifest_window(manifest_path: Path) -> tuple[date, date] | None:
         manifest = read_json(manifest_path)
         start = date.fromisoformat(manifest["start"])
         end = date.fromisoformat(manifest["end"])
+        # Ignore corrupted/inverted manifests instead of crashing an offline run.
         if start > end:
             log.warning("Manifest window in '%s' has start > end; ignoring.", manifest_path)
             return None
@@ -210,7 +217,7 @@ def prompt_for_run_options(
     """Interactively collect repo, mode, and 1-30 day window; return None if cancelled."""
     print("\n=== PR Compliance Pipeline Setup ===")
     try:
-        # 1. Repository
+        # 1. Repository (accepts blank Enter to keep default args.repo)
         while True:
             repo_input = input_fn(f"Repository [{args.repo}]: ").strip()
             candidate = repo_input or args.repo
@@ -219,7 +226,7 @@ def prompt_for_run_options(
                 break
             print(f"  Please use owner/repo format (for example: {DEFAULT_REPO}).")
 
-        # 2. Mode
+        # 2. Mode (live GitHub pull vs offline cached re-run)
         print("\nRun mode:")
         print("  [1] Pull from GitHub + Analyze (default)")
         print("  [2] Offline only (reuse cached PR files)")
@@ -233,7 +240,7 @@ def prompt_for_run_options(
                 break
             print("  Enter 1 or 2.")
 
-        # 3. Date window
+        # 3a. Offline date window (defaults to manifest.json window when choice is 1)
         if args.skip_extract:
             print("\nOffline date window:")
             print("  [1] Use saved manifest.json window (default)")
@@ -249,6 +256,7 @@ def prompt_for_run_options(
                     return args
                 print("  Enter 1 or 2.")
 
+        # 3b. Online download window presets (1..30 days inclusive UTC)
         print(f"\nDate window to download (max {MAX_WINDOW_DAYS} days, inclusive UTC):")
         print(f"  [1] Last {DEFAULT_DAYS} days (default)")
         print("  [2] Last 1 day (24h)")
@@ -283,6 +291,7 @@ def prompt_for_run_options(
                 break
             print("  Enter a choice from 1 to 6.")
 
+        # Warn before running large (> 7 day) downloads and estimate quota usage for default repo.
         start, end = resolve_date_range(args, today=today)
         span_days = (end - start).days + 1
         if span_days > DEFAULT_DAYS:
@@ -309,6 +318,7 @@ def prompt_for_run_options(
 
         return args
     except (EOFError, KeyboardInterrupt):
+        # Gracefully cancel on Ctrl+C or closed stdin instead of printing a traceback.
         print("\nCancelled.")
         return None
 
@@ -319,6 +329,7 @@ def prompt_launch_dashboard(input_fn: Callable[[str], str] = input) -> bool:
         reply = input_fn("\nLaunch Streamlit dashboard now? [Y/n]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return False
+    # Pressing Enter (empty string) defaults to Yes.
     return reply not in {"n", "no"}
 
 
@@ -326,12 +337,14 @@ def launch_dashboard(app_path: Path = APP_PATH) -> int:
     """Start the Streamlit dashboard using the currently active Python interpreter."""
     log.info("Launching Streamlit dashboard: %s", app_path)
     try:
+        # Use sys.executable so Streamlit runs inside the active .venv even without global PATH setup.
         completed = subprocess.run(
             [sys.executable, "-m", "streamlit", "run", str(app_path)],
             check=False,
         )
         return completed.returncode
     except KeyboardInterrupt:
+        # Ctrl+C stops Streamlit cleanly with exit code 0.
         return 0
 
 
@@ -372,6 +385,7 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
         )
     else:
         log.info("Stage 1/3 - Extract: skipped")
+        # Reuse the saved manifest window offline unless the caller explicitly passed --start/--end.
         manifest_window = read_manifest_window(manifest_path)
         if args.start is not None or args.end is not None:
             window = resolve_date_range(args, today=today)
@@ -381,6 +395,7 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
     # --- Stage 2: Transform ---
     if not args.skip_transform:
         prs_dir = paths["prs_dir"]
+        # Fail with a clear message if no cached pr_*.json bundles exist yet.
         if not prs_dir.exists() or not any(prs_dir.glob("pr_*.json")):
             raise FileNotFoundError(
                 f"No raw PR files found in '{prs_dir}'. Run without --skip-extract first."
@@ -413,6 +428,7 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
             raise FileNotFoundError(
                 f"Processed file not found at '{processed_json}'. Run without --skip-transform first."
             )
+        # Omit extract manifest stats when an offline run analyzes a different window than manifest.json.
         if not manifest_path.exists():
             manifest_arg = None
         elif args.skip_extract and (manifest_window is None or window != manifest_window):
@@ -445,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `python main.py`; returns a shell exit code (0, 1, or 2)."""
     effective_argv = sys.argv[1:] if argv is None else argv
     args = parse_args(argv)
+    # Enter interactive setup only when run with zero flags inside a real terminal (not piped/CI).
     interactive = (len(effective_argv) == 0) and (not args.no_prompt) and sys.stdin.isatty()
 
     if interactive:
@@ -458,9 +475,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         summary = run_pipeline(args)
     except (FileNotFoundError, ValueError) as exc:
+        # Convert expected runtime/config issues into a clean error log and exit code 1.
         log.error("%s", exc)
         return 1
 
+    # Log the headline pass count when the report stage ran and returned metrics.
     rep = summary["report"]
     if isinstance(rep, dict) and {"compliant_prs", "total_prs", "compliance_rate"}.issubset(rep):
         log.info(
@@ -472,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         log.info("Pipeline finished.")
 
+    # Auto-launch dashboard if requested by flag, or prompt if running interactively.
     if args.launch_dashboard:
         return launch_dashboard()
     if interactive and prompt_launch_dashboard():
@@ -481,5 +501,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# Pass main()'s numeric return value directly to the OS as the process exit code.
 if __name__ == "__main__":
     raise SystemExit(main())

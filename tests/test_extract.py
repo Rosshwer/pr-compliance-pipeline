@@ -1,13 +1,17 @@
 """Mocked tests for the extract stage: no real network calls are made."""
-import json
-import time
-from datetime import date
-from unittest.mock import patch
 
+# --- Built-in Python library imports ---
+import json                      # Decodes saved raw PR files and builds callback bodies
+import time                      # Generates realistic X-RateLimit-Reset timestamps
+from datetime import date        # Fixed UTC dates for window/range tests
+from unittest.mock import patch  # Replaces time.sleep so backoff tests run instantaneously
+
+# --- Third-party testing and HTTP mocking libraries ---
 import pytest
 import requests
-import responses
+import responses                 # Intercepts requests calls and returns fake GitHub API responses
 
+# --- Module under test ---
 from src import extract
 from src.extract import GitHubClient, date_windows, run_extract, search_merged_prs
 
@@ -22,11 +26,13 @@ def no_sleep():
 
 
 def make_client():
+    """Create a GitHubClient with short retry timing for unit tests."""
     return GitHubClient("fake-token", max_retries=3, base_delay=1)
 
 
 @responses.activate
 def test_pagination_follows_link_header():
+    """Verify get_paged() follows rel='next' links across 3 pages and merges results."""
     responses.add(responses.GET, f"{BASE}/items", json=[1, 2],
                   headers={"Link": f'<{BASE}/items?page=2>; rel="next"'})
     responses.add(responses.GET, f"{BASE}/items?page=2", json=[3, 4],
@@ -39,12 +45,14 @@ def test_pagination_follows_link_header():
 
 @responses.activate
 def test_pagination_with_items_key():
+    """Verify get_paged() extracts a nested list when items_key is supplied."""
     responses.add(responses.GET, f"{BASE}/runs", json={"total_count": 2, "check_runs": [{"n": 1}, {"n": 2}]})
     assert make_client().get_paged("/runs", items_key="check_runs") == [{"n": 1}, {"n": 2}]
 
 
 @responses.activate
 def test_retries_server_errors_with_exponential_backoff(no_sleep):
+    """502/503 responses retry with doubling delays (plus 0..1 s jitter) until success."""
     responses.add(responses.GET, f"{BASE}/x", status=502)
     responses.add(responses.GET, f"{BASE}/x", status=503)
     responses.add(responses.GET, f"{BASE}/x", json={"ok": True})
@@ -57,6 +65,7 @@ def test_retries_server_errors_with_exponential_backoff(no_sleep):
 
 @responses.activate
 def test_gives_up_after_max_retries():
+    """Persistent 500 errors eventually raise HTTPError once retries are exhausted."""
     responses.add(responses.GET, f"{BASE}/x", status=500)
     with pytest.raises(requests.HTTPError):
         make_client().get("/x")
@@ -64,6 +73,7 @@ def test_gives_up_after_max_retries():
 
 @responses.activate
 def test_retries_network_errors():
+    """Transient ConnectionError exceptions are retried just like 5xx responses."""
     responses.add(responses.GET, f"{BASE}/x", body=requests.ConnectionError("boom"))
     responses.add(responses.GET, f"{BASE}/x", json={"ok": 1})
     assert make_client().get("/x").json() == {"ok": 1}
@@ -71,6 +81,7 @@ def test_retries_network_errors():
 
 @responses.activate
 def test_waits_until_reset_when_primary_rate_limited(no_sleep):
+    """403 with X-RateLimit-Remaining=0 sleeps until X-RateLimit-Reset and retries."""
     reset = str(int(time.time()) + 30)
     responses.add(responses.GET, f"{BASE}/x", status=403, json={"message": "API rate limit exceeded"},
                   headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
@@ -83,6 +94,7 @@ def test_waits_until_reset_when_primary_rate_limited(no_sleep):
 
 @responses.activate
 def test_honours_retry_after_header(no_sleep):
+    """429 with Retry-After sleeps for Retry-After + 1 seconds before retrying."""
     responses.add(responses.GET, f"{BASE}/x", status=429, headers={"Retry-After": "7"})
     responses.add(responses.GET, f"{BASE}/x", json={})
     make_client().get("/x")
@@ -91,6 +103,7 @@ def test_honours_retry_after_header(no_sleep):
 
 @responses.activate
 def test_non_rate_limit_403_is_not_retried():
+    """Permission-denied 403 responses raise immediately without wasting retries."""
     responses.add(responses.GET, f"{BASE}/x", status=403, json={"message": "Resource not accessible by personal access token"})
     client = make_client()
     with pytest.raises(requests.HTTPError):
@@ -100,6 +113,7 @@ def test_non_rate_limit_403_is_not_retried():
 
 @responses.activate
 def test_sleeps_when_quota_is_nearly_empty(no_sleep):
+    """Proactively sleeps when X-RateLimit-Remaining drops below LOW_QUOTA_THRESHOLD."""
     reset = str(int(time.time()) + 20)
     responses.add(responses.GET, f"{BASE}/x", json={}, headers={"X-RateLimit-Remaining": "3", "X-RateLimit-Reset": reset})
     make_client().get("/x")
@@ -107,6 +121,7 @@ def test_sleeps_when_quota_is_nearly_empty(no_sleep):
 
 
 def test_date_windows_cover_range_without_overlap():
+    """12-day span chunked by 5 days yields 5 + 5 + 2 contiguous, non-overlapping windows."""
     windows = list(date_windows(date(2026, 12, 1), date(2026, 12, 12), 5))
     assert windows == [(date(2026, 12, 1), date(2026, 12, 5)),
                        (date(2026, 12, 6), date(2026, 12, 10)),
@@ -115,6 +130,7 @@ def test_date_windows_cover_range_without_overlap():
 
 @responses.activate
 def test_search_splits_window_when_over_1000_results():
+    """Windows reporting >1,000 search hits recursively split in half to avoid truncation."""
     def callback(request):
         q = request.params["q"]
         wide = "2026-12-01..2026-12-04" in q
@@ -134,6 +150,7 @@ def test_search_splits_window_when_over_1000_results():
 
 @responses.activate
 def test_search_follows_pagination():
+    """Search API results spanning multiple pages are unioned into one PR-number set."""
     responses.add(responses.GET, f"{BASE}/search/issues", json={"total_count": 3, "items": [{"number": 1}, {"number": 2}]},
                   headers={"Link": f'<{BASE}/search/issues?page=2>; rel="next"'})
     responses.add(responses.GET, f"{BASE}/search/issues?page=2", json={"total_count": 3, "items": [{"number": 3}]})
@@ -141,6 +158,7 @@ def test_search_follows_pagination():
 
 
 def register_pr(number, sha="abc", reviews=None, runs=None):
+    """Register fake responses for all 4 endpoints fetched by fetch_pr_bundle()."""
     responses.add(responses.GET, f"{BASE}/repos/o/r/pulls/{number}", json={"number": number, "head": {"sha": sha}})
     responses.add(responses.GET, f"{BASE}/repos/o/r/pulls/{number}/reviews", json=reviews or [])
     responses.add(responses.GET, f"{BASE}/repos/o/r/commits/{sha}/check-runs", json={"total_count": len(runs or []), "check_runs": runs or []})
@@ -149,6 +167,7 @@ def register_pr(number, sha="abc", reviews=None, runs=None):
 
 @responses.activate
 def test_run_extract_saves_files_caches_and_records_failures(tmp_path):
+    """Verify atomic saves, failure isolation (PR #12 404), and cache skipping on re-run."""
     responses.add(responses.GET, f"{BASE}/search/issues",
                   json={"total_count": 3, "items": [{"number": 10}, {"number": 11}, {"number": 12}]})
     register_pr(10, "sha10", reviews=[{"state": "APPROVED"}], runs=[{"name": "tests"}])
@@ -164,6 +183,7 @@ def test_run_extract_saves_files_caches_and_records_failures(tmp_path):
     assert saved["reviews"][0]["state"] == "APPROVED" and saved["check_runs"][0]["name"] == "tests"
     assert not list((tmp_path / "o__r" / "prs").glob("*.tmp"))          # no temporary files left
 
+    # Re-running skips PR #10 and #11 from cache and retries only failed PR #12.
     calls_before = client.call_count
     second = run_extract("o/r", date(2026, 12, 1), date(2026, 12, 1), out_root=str(tmp_path), client=client)
     assert second["prs_skipped_already_saved"] == 2                      # cached: only 12 is retried
@@ -171,6 +191,7 @@ def test_run_extract_saves_files_caches_and_records_failures(tmp_path):
 
 
 def test_validate_date_range_accepts_30_days_and_rejects_over_limit():
+    """validate_date_range() accepts exactly 30 days and rejects >30 days or start > end."""
     assert extract.validate_date_range(date(2026, 12, 1), date(2026, 12, 30)) == 30
 
     with pytest.raises(ValueError, match="30-day maximum"):
@@ -181,6 +202,7 @@ def test_validate_date_range_accepts_30_days_and_rejects_over_limit():
 
 
 def test_extract_parse_args_enforces_30_day_cap():
+    """CLI parser defaults to 7 days, accepts 30, and exits with code 2 on invalid ranges."""
     assert extract.parse_args([]).days == 7
     assert extract.parse_args(["--days", "30"]).days == 30
 
@@ -195,5 +217,6 @@ def test_extract_parse_args_enforces_30_day_cap():
 
 
 def test_run_extract_rejects_span_over_30_days(tmp_path):
+    """run_extract() enforces the 30-day cap even when called directly from Python."""
     with pytest.raises(ValueError, match="30-day maximum"):
         run_extract("o/r", date(2026, 11, 1), date(2026, 12, 2), out_root=str(tmp_path), client=make_client())

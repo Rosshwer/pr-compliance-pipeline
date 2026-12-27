@@ -1,7 +1,10 @@
 """Unit tests for Task 4 - src/report.py."""
+
+# --- Third-party libraries ---
 import pandas as pd
 import pytest
 
+# --- Module and helpers under test ---
 from src.report import (
     _choose_time_bucket,
     _failure_reason,
@@ -46,12 +49,14 @@ def _make_record(**overrides) -> dict:
 
 
 def test_pct_normal_and_zero():
+    """Percentages round to 1 decimal place and safely return 0.0 when total is zero."""
     assert _pct(48, 55) == 87.3
     assert _pct(1, 3) == 33.3
     assert _pct(0, 0) == 0.0
 
 
 def test_failure_reason_variants():
+    """Verify plain-English failure reason strings for review, check, combined, and CSV inputs."""
     # Review: older commit + self-merged
     row_rev = pd.Series(_make_record(
         review_passed=False,
@@ -112,6 +117,7 @@ def test_failure_reason_variants():
 
 
 def test_save_tabular_exports_round_trip(tmp_path):
+    """CSV flattens failed_checks text while Parquet keeps list[str] without mutating df."""
     df = pd.DataFrame([
         _make_record(pr_number=1),
         _make_record(
@@ -147,6 +153,7 @@ def test_save_tabular_exports_round_trip(tmp_path):
 
 
 def test_build_compliance_chart_creates_png(tmp_path):
+    """Chart builder writes a real PNG image file (verified via 8-byte PNG magic header)."""
     df = pd.DataFrame([
         _make_record(pr_number=1, merged_at="2026-12-12T02:00:00Z"),
         _make_record(
@@ -168,6 +175,7 @@ def test_build_compliance_chart_creates_png(tmp_path):
 
 
 def test_build_summary_markdown_counts_and_escaping():
+    """Verify summary rates, chart link, PR link, and pipe-character escaping in titles."""
     df = pd.DataFrame([
         _make_record(pr_number=101),
         _make_record(
@@ -191,12 +199,14 @@ def test_build_summary_markdown_counts_and_escaping():
 
 
 def test_build_summary_markdown_all_compliant():
+    """Clean datasets render the 'all merged PRs passed' message instead of an empty table."""
     df = pd.DataFrame([_make_record(pr_number=1)])
     md = build_summary_markdown(df)
     assert "All merged PRs in this window passed both code review and automated checks." in md
 
 
 def test_run_report_end_to_end(tmp_path):
+    """End-to-end check verifying CSV, Parquet, chart PNG, summary.md, and return metrics."""
     in_path = tmp_path / "pr_compliance.json"
     data_dir = tmp_path / "processed"
     report_dir = tmp_path / "reports"
@@ -227,6 +237,7 @@ def test_run_report_end_to_end(tmp_path):
 
 
 def test_run_report_empty_input_raises(tmp_path):
+    """Empty processed JSON raises ValueError instead of creating blank artifacts."""
     in_path = tmp_path / "empty.json"
     write_json(in_path, [])
 
@@ -235,6 +246,7 @@ def test_run_report_empty_input_raises(tmp_path):
 
 
 def test_choose_time_bucket_switches_by_span():
+    """Buckets switch automatically: 6-hour (<=3d), daily (<=21d), Monday-aligned weekly (>21d)."""
     ts_6h = pd.to_datetime(
         pd.Series(["2026-12-12T00:00:00Z", "2026-12-13T12:00:00Z"]),
         utc=True,
@@ -275,6 +287,7 @@ def test_choose_time_bucket_switches_by_span():
 
 
 def test_build_summary_markdown_top_five_authors():
+    """Top 5 table orders by non-compliant count, total PRs, then name — excluding rank #6."""
     records = [
         _make_record(pr_number=1, author="top_author", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
         _make_record(pr_number=2, author="top_author", compliant=False, review_passed=False, approver_count=0),
@@ -297,6 +310,7 @@ def test_build_summary_markdown_top_five_authors():
     assert "| `beta` | 1 | 1 | 100.0% | 0 review, 1 checks |" in md
     assert "| `gamma` | 1 | 1 | 100.0% | 0 review, 1 checks |" in md
 
+    # zeta ranks #6 alphabetically and should appear in the full PR table, not the Top 5 table.
     top5_section = (
         md.split("## Top 5 Authors with Non-Compliant Merges")[1]
         .split("## Non-Compliant Pull Requests")[0]
@@ -306,6 +320,7 @@ def test_build_summary_markdown_top_five_authors():
 
 
 def test_build_summary_markdown_manifest_fallback_and_no_failed_authors():
+    """Verify graceful placeholder text when manifest is omitted and zero authors failed."""
     df = pd.DataFrame([_make_record(pr_number=1)])
     md = build_summary_markdown(df)
     assert "No authors had non-compliant merges in this window." in md
@@ -313,6 +328,7 @@ def test_build_summary_markdown_manifest_fallback_and_no_failed_authors():
 
 
 def test_run_report_with_manifest_and_missing_manifest(tmp_path):
+    """Manifest stats render when present and fall back cleanly with a warning when missing."""
     in_path = tmp_path / "pr_compliance.json"
     manifest_path = tmp_path / "manifest.json"
 

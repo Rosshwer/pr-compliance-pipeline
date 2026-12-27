@@ -1,8 +1,9 @@
 """Task 5 - Interactive Streamlit PR compliance dashboard."""
 
-from datetime import date, timedelta
-from pathlib import Path
-import sys
+# --- Built-in Python library imports ---
+from datetime import date, timedelta  # Handles UTC date bounds and preset day math
+from pathlib import Path              # Cross-platform file path handling
+import sys                            # Adds project root to sys.path for Streamlit imports
 
 # Ensure `from src.*` imports work whether launched via `streamlit run src/app.py`
 # or `python -m streamlit run src/app.py`.
@@ -10,22 +11,27 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import altair as alt
-import pandas as pd
-import streamlit as st
+# --- Third-party visualization and dashboard libraries ---
+import altair as alt      # Interactive Vega-Lite stacked bar charts with hover tooltips
+import pandas as pd       # Tabular filtering, grouping, and aggregations
+import streamlit as st    # Web UI framework, sidebar controls, caching, and layout
 
+# --- Project helper imports ---
 from src.report import _choose_time_bucket, _failure_reason, _pct
 from src.utils import read_json
 
+# --- Default input file paths (matching main.py and src/report.py) ---
 DEFAULT_PARQUET_PATH = Path("data/processed/pr_compliance.parquet")
 DEFAULT_JSON_FALLBACK_PATH = Path("data/processed/pr_compliance.json")
 DEFAULT_MANIFEST_PATH = Path("data/raw/home-assistant__core/manifest.json")
 
+# --- Shared visual styling and sidebar option constants ---
 PASS_COLOR = "#2e8b57"
 FAIL_COLOR = "#c94c4c"
 STATUS_OPTIONS = ["All", "Compliant", "Non-compliant", "Failed Review", "Failed Checks"]
 PRESET_DAYS_MAP = {"1D": 1, "7D": 7, "14D": 14, "30D": 30}
 
+# --- Cumulative compliance strictness policy labels and explanations ---
 POLICY_STRICT = "Strict"
 POLICY_SELF_MERGE = "Allow Self-Merge"
 POLICY_BOT_REVIEWS = "Allow Self-Merge + Bot Reviews"
@@ -52,8 +58,10 @@ def load_compliance_data(
     json_fallback_path: Path | None = DEFAULT_JSON_FALLBACK_PATH,
 ) -> pd.DataFrame:
     """Load processed PR compliance records from Parquet, falling back to JSON."""
+    # Prefer Parquet because it is faster and preserves list[str] types natively.
     if parquet_path.exists():
         return pd.read_parquet(parquet_path)
+    # Fall back to the transformed JSON file if Parquet has not been exported yet.
     if json_fallback_path is not None and json_fallback_path.exists():
         return pd.DataFrame(read_json(json_fallback_path))
     raise FileNotFoundError(
@@ -74,10 +82,12 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     """Add parsed UTC timestamps and plain-English failure reasons without mutating input."""
     out = df.copy()
     if out.empty:
+        # Preserve expected derived column schemas even for empty DataFrames.
         out["merged_dt"] = pd.Series(dtype="datetime64[ns, UTC]")
         out["failure_reason"] = pd.Series(dtype="object")
         return out
 
+    # Parse ISO-8601 merge timestamps once upfront so filters/charts stay fast.
     out["merged_dt"] = pd.to_datetime(out["merged_at"], utc=True, format="ISO8601")
     out["failure_reason"] = [
         "" if bool(row["compliant"]) else _failure_reason(row)
@@ -95,6 +105,7 @@ def _policy_failure_reason(row: pd.Series, policy: str) -> str:
     """Build a plain-English failure reason aligned with the active strictness policy."""
     if bool(row["compliant"]):
         return ""
+    # Reuse src/report.py's canonical phrasing when running under the default Strict policy.
     if policy == POLICY_STRICT:
         return _failure_reason(row)
 
@@ -105,6 +116,7 @@ def _policy_failure_reason(row: pd.Series, policy: str) -> str:
             rev_notes.append("unresolved change request")
         if bool(row["approved_on_older_commit"]):
             rev_notes.append("approved on older commit only")
+        # Include stale bot-approval context only in the bot-reviews tier when column exists.
         if (
             policy == POLICY_BOT_REVIEWS
             and "bot_approved_on_older_commit" in row.index
@@ -120,6 +132,7 @@ def _policy_failure_reason(row: pd.Series, policy: str) -> str:
         reasons.append(f"Review: {', '.join(rev_notes)}")
 
     if not bool(row["checks_passed"]):
+        # Temporarily mark review_passed=True so _failure_reason() returns only the check text.
         check_row = row.copy()
         check_row["review_passed"] = True
         reasons.append(_failure_reason(check_row))
@@ -138,6 +151,7 @@ def apply_strictness_policy(df: pd.DataFrame, policy: str = POLICY_STRICT) -> pd
     if "merged_dt" not in out.columns or "failure_reason" not in out.columns:
         out = prepare_dataframe(out)
 
+    # Always derive from the raw counters/flags so switching modes back and forth is idempotent.
     human_ok = out["approver_count"].fillna(0).astype(int) >= 1
     no_cr = ~out["has_unresolved_changes_requested"].fillna(False).astype(bool)
     self_merged = out["self_merged_without_review"].fillna(False).astype(bool)
@@ -148,6 +162,7 @@ def apply_strictness_policy(df: pd.DataFrame, policy: str = POLICY_STRICT) -> pd
     elif policy == POLICY_SELF_MERGE:
         review_ok = (human_ok | self_merged) & no_cr
     else:
+        # Gracefully treat bot approvals as 0 if reading an older processed file without bot columns.
         bot_ok = (
             out["bot_approver_count"].fillna(0).astype(int) >= 1
             if "bot_approver_count" in out.columns
@@ -171,6 +186,7 @@ def summarize_policy_impact(df: pd.DataFrame, policy: str) -> dict:
             "bot_review_overrides": 0,
         }
 
+    # Reconstruct Strict pass masks so deltas reflect the exact active filter slice.
     human_ok = df["approver_count"].fillna(0).astype(int) >= 1
     no_cr = ~df["has_unresolved_changes_requested"].fillna(False).astype(bool)
     strict_review = human_ok & no_cr
@@ -183,6 +199,7 @@ def summarize_policy_impact(df: pd.DataFrame, policy: str) -> dict:
         else pd.Series(False, index=df.index)
     )
 
+    # Credit self-merge overrides first so a PR that is BOTH self-merged and bot-approved is never double-counted.
     self_merge_overrides = (~strict_review) & self_merged & no_cr
     if policy == POLICY_SELF_MERGE:
         bot_review_overrides = pd.Series(False, index=df.index)
@@ -202,16 +219,19 @@ def build_day_presets(min_date: date, max_date: date) -> tuple[list[str], str, l
 
     Returns (options, default_option, unavailable_labels, loaded_span_days).
     """
+    # Inclusive span in calendar days (e.g., Dec 7..Dec 13 = 7 days).
     span_days = (max_date - min_date).days + 1
     unavailable = [label for label, days in PRESET_DAYS_MAP.items() if days > span_days]
 
     if span_days == 1:
         return ["1D", "Custom"], "1D", unavailable, span_days
 
+    # When loaded span matches a standard preset exactly, default straight to that preset.
     if span_days in (7, 14, 30):
         available = [label for label, days in PRESET_DAYS_MAP.items() if days <= span_days]
         return available + ["Custom"], f"{span_days}D", unavailable, span_days
 
+    # Non-standard spans (e.g., 10 days) expose "All" plus any strictly shorter presets.
     available = [label for label, days in PRESET_DAYS_MAP.items() if days < span_days]
     return ["All"] + available + ["Custom"], "All", unavailable, span_days
 
@@ -223,6 +243,7 @@ def resolve_preset_range(preset: str, min_date: date, max_date: date) -> tuple[d
     days = PRESET_DAYS_MAP.get(preset)
     if days is None:
         return min_date, max_date
+    # Clamp start date so presets never fall earlier than the loaded dataset.
     start = max(min_date, max_date - timedelta(days=days - 1))
     return start, max_date
 
@@ -258,11 +279,13 @@ def filter_prs(
     if "merged_dt" not in filtered.columns or "failure_reason" not in filtered.columns:
         filtered = prepare_dataframe(filtered)
 
+    # 1. Inclusive UTC date range filter.
     if date_range is not None:
         start_date, end_date = date_range
         merged_dates = filtered["merged_dt"].dt.date
         filtered = filtered[(merged_dates >= start_date) & (merged_dates <= end_date)]
 
+    # 2. Compliance status dropdown filter.
     if status == "Compliant":
         filtered = filtered[filtered["compliant"].astype(bool)]
     elif status == "Non-compliant":
@@ -272,12 +295,15 @@ def filter_prs(
     elif status == "Failed Checks":
         filtered = filtered[~filtered["checks_passed"].astype(bool)]
 
+    # 3. Bot-authored PR toggle (separate from bot-submitted reviews).
     if not include_bots:
         filtered = filtered[~filtered["author_is_bot"].astype(bool)]
 
+    # 4. Specific author multiselect filter.
     if authors:
         filtered = filtered[filtered["author"].isin(authors)]
 
+    # 5. Case-insensitive literal substring search across PR #, title, author, and reason.
     query = search_query.strip().lower()
     if query:
         haystack = (
@@ -289,6 +315,7 @@ def filter_prs(
             + " "
             + filtered["failure_reason"].fillna("").astype(str)
         ).str.lower()
+        # regex=False prevents characters like "[" or "(" in user searches from crashing.
         filtered = filtered[haystack.str.contains(query, regex=False)]
 
     return filtered
@@ -354,6 +381,7 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
     """Build long-format stacked bar data using Task 4's auto-selected UTC buckets."""
     merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601")
     bucket_info = _choose_time_bucket(merged_ts)
+    # Altair displays single-line axis labels more cleanly than Matplotlib's multi-line "\n".
     label_fmt = bucket_info["label_fmt"].replace("\n", " ")
 
     bucket_df = pd.DataFrame({
@@ -367,6 +395,7 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
     )
     grouped["non_compliant"] = grouped["total"] - grouped["compliant"]
 
+    # Preserve chronological label order so Altair does not sort month strings alphabetically.
     ordered_labels = [ts.strftime(label_fmt) for ts in grouped.index]
     rows = []
     for (_, row), label in zip(grouped.iterrows(), ordered_labels):
@@ -378,7 +407,7 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
             "window": label,
             "status": "Compliant",
             "count": comp,
-            "stack_order": 0,
+            "stack_order": 0,   # Bottom stack segment (green)
             "bucket_total": tot,
             "compliance_pct": rate,
         })
@@ -386,7 +415,7 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
             "window": label,
             "status": "Non-compliant",
             "count": non_comp,
-            "stack_order": 1,
+            "stack_order": 1,   # Top stack segment (red)
             "bucket_total": tot,
             "compliance_pct": rate,
         })
@@ -441,6 +470,7 @@ def build_top_authors_table(df: pd.DataFrame, limit: int | None = 10) -> pd.Data
     if failed_df.empty:
         return pd.DataFrame(columns=cols)
 
+    # Denominator uses all merged PRs by each author in the filtered slice.
     total_by_author = df.groupby("author", dropna=False)["pr_number"].count()
     rows = []
     for author, grp in failed_df.groupby("author", dropna=False):
@@ -455,6 +485,7 @@ def build_top_authors_table(df: pd.DataFrame, limit: int | None = 10) -> pd.Data
             int((~grp["checks_passed"].astype(bool)).sum()),
         ))
 
+    # Sort: most non-compliant desc, total merged desc, then author login asc.
     rows.sort(key=lambda r: (-r[1], -r[2], r[0]))
     if limit is not None:
         rows = rows[:limit]
@@ -497,6 +528,7 @@ def build_pr_display_table(df: pd.DataFrame) -> pd.DataFrame:
 
 def _make_time_chart(bucket_long_df: pd.DataFrame, ordered_labels: list[str], bucket_info: dict) -> alt.Chart:
     """Create the interactive stacked compliance-over-time Altair bar chart."""
+    # Tilt labels once more than 8 buckets appear so timestamps don't overlap.
     angle = -30 if len(ordered_labels) > 8 else 0
     return (
         alt.Chart(bucket_long_df)
@@ -565,6 +597,7 @@ def _make_control_chart(control_df: pd.DataFrame) -> alt.Chart:
 
 
 def _file_mtime(path: Path) -> int:
+    """Return file modification time in nanoseconds (0 if missing) to bust Streamlit cache."""
     return path.stat().st_mtime_ns if path.exists() else 0
 
 
@@ -575,6 +608,7 @@ def _cached_load_prepared(
     parquet_mtime: int,
     json_mtime: int,
 ) -> pd.DataFrame:
+    """Cache the loaded and prepared dataset until either source file changes on disk."""
     _ = (parquet_mtime, json_mtime)  # busts cache when pipeline writes fresh outputs
     raw_df = load_compliance_data(Path(parquet_path_str), Path(json_fallback_str))
     return prepare_dataframe(raw_df)
@@ -582,6 +616,7 @@ def _cached_load_prepared(
 
 @st.cache_data(show_spinner=False)
 def _cached_load_manifest(manifest_path_str: str, manifest_mtime: int) -> dict | None:
+    """Cache manifest.json until it changes on disk."""
     _ = manifest_mtime
     return load_manifest(Path(manifest_path_str))
 
@@ -594,6 +629,7 @@ def main() -> None:
         layout="wide",
     )
 
+    # --- Load processed dataset and optional extract manifest ---
     try:
         base_df = _cached_load_prepared(
             str(DEFAULT_PARQUET_PATH),
@@ -618,7 +654,7 @@ def main() -> None:
         st.warning("The compliance dataset is empty.")
         st.stop()
 
-    # --- Sidebar filters ---
+    # --- Sidebar: live compliance strictness policy selector ---
     st.sidebar.header("Filters")
     strictness_policy = st.sidebar.radio(
         "Compliance strictness",
@@ -629,14 +665,17 @@ def main() -> None:
     st.sidebar.caption(STRICTNESS_DESCRIPTIONS[strictness_policy])
     st.sidebar.divider()
 
+    # Recompute review_passed, compliant, and failure_reason on a copy for the chosen policy.
     df = apply_strictness_policy(base_df, strictness_policy)
 
+    # --- Sidebar: quick-range presets kept in sync with manual date picker ---
     min_date = df["merged_dt"].min().date()
     max_date = df["merged_dt"].max().date()
     preset_options, default_preset, unavailable_presets, loaded_span_days = build_day_presets(
         min_date, max_date
     )
 
+    # Reset widget defaults only when a newly loaded dataset has different date bounds.
     bounds = (min_date, max_date)
     if st.session_state.get("_loaded_bounds") != bounds:
         st.session_state["_loaded_bounds"] = bounds
@@ -646,11 +685,13 @@ def main() -> None:
         st.session_state["window_preset"] = default_preset
 
     def _on_preset_change() -> None:
+        # Clicking a preset updates the date picker to match that range.
         chosen = st.session_state.get("window_preset")
         if chosen and chosen != "Custom":
             st.session_state["date_range_input"] = resolve_preset_range(chosen, min_date, max_date)
 
     def _on_date_input_change() -> None:
+        # Editing dates manually flips the preset indicator to "Custom".
         st.session_state["window_preset"] = "Custom"
 
     st.sidebar.segmented_control(
@@ -675,6 +716,7 @@ def main() -> None:
         key="date_range_input",
         on_change=_on_date_input_change,
     )
+    # Streamlit returns a 1-element tuple while the user is halfway through picking a range.
     if isinstance(picked_dates, tuple):
         if len(picked_dates) == 2:
             date_range = (picked_dates[0], picked_dates[1])
@@ -685,6 +727,7 @@ def main() -> None:
     else:
         date_range = (picked_dates, picked_dates)
 
+    # --- Sidebar: status, bot-author, author, and text search filters ---
     status_filter = st.sidebar.selectbox("Compliance status", STATUS_OPTIONS, index=0)
     include_bots = st.sidebar.checkbox("Include bot-authored PRs", value=True)
     all_authors = sorted(df["author"].dropna().astype(str).unique().tolist())
@@ -706,7 +749,7 @@ def main() -> None:
     st.sidebar.divider()
     st.sidebar.caption(f"Showing **{len(filtered_df)}** of **{len(df)}** merged PRs")
 
-    # --- Header ---
+    # --- Page header ---
     span_start = df["merged_dt"].min().strftime("%Y-%m-%d %H:%M UTC")
     span_end = df["merged_dt"].max().strftime("%Y-%m-%d %H:%M UTC")
     st.title("PR Compliance Audit Dashboard")
@@ -715,6 +758,7 @@ def main() -> None:
         f"  |  Policy: **{strictness_policy}**"
     )
 
+    # Prompt user to re-run offline transform if viewing an older file without bot columns.
     if strictness_policy == POLICY_BOT_REVIEWS and not has_bot_review_data(base_df):
         st.warning(
             "This processed dataset was generated before bot-review tracking was added. "
@@ -722,7 +766,7 @@ def main() -> None:
             "to load bot approvals from your cached PR files."
         )
 
-    # Warn if any calendar day inside the selected range has zero PRs in the loaded dataset
+    # Warn if any calendar day inside the selected range has zero PRs in the loaded dataset.
     missing_days = find_missing_dates(df, date_range[0], date_range[1])
     if missing_days:
         preview = ", ".join(d.isoformat() for d in missing_days[:7])
@@ -737,6 +781,7 @@ def main() -> None:
         st.info("No merged PRs match the current filters. Try widening the date range or clearing filters.")
         st.stop()
 
+    # Show exact override counts whenever a relaxed policy is active.
     impact = summarize_policy_impact(filtered_df, strictness_policy)
     if strictness_policy != POLICY_STRICT:
         parts = []
@@ -753,7 +798,7 @@ def main() -> None:
 
     kpis = compute_kpis(filtered_df)
 
-    # --- Headline KPIs ---
+    # --- Headline KPI cards ---
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Merged PRs", kpis["total_prs"])
     c2.metric(
@@ -794,7 +839,7 @@ def main() -> None:
 
     st.divider()
 
-    # --- Charts ---
+    # --- Side-by-side interactive Altair charts ---
     time_long_df, ordered_labels, bucket_info = build_time_bucket_table(filtered_df)
     control_df = build_control_breakdown_table(filtered_df)
 
@@ -809,7 +854,7 @@ def main() -> None:
 
     st.caption(f"Chart time buckets: {bucket_info['summary_note']}.")
 
-    # --- Risk Signals ---
+    # --- Risk Signal counters ---
     st.subheader("Key Risk Signals")
     r1, r2, r3, r4, r5 = st.columns(5)
     r1.metric("Stale Approvals", kpis["older_commit"])
@@ -820,7 +865,7 @@ def main() -> None:
 
     st.divider()
 
-    # --- Top Authors ---
+    # --- Top Authors table ---
     st.subheader("Top Authors with Non-Compliant Merges")
     top_authors_df = build_top_authors_table(filtered_df, limit=10)
     if top_authors_df.empty:
@@ -838,7 +883,7 @@ def main() -> None:
 
     st.divider()
 
-    # --- Pull Requests Table ---
+    # --- Pull Requests table + filtered CSV download ---
     header_col, btn_col = st.columns([4, 1])
     with header_col:
         st.subheader(f"Pull Requests ({len(filtered_df)})")
@@ -871,7 +916,7 @@ def main() -> None:
         },
     )
 
-    # --- Data Quality & Methodology ---
+    # --- Collapsible Data Quality & Methodology notes ---
     with st.expander("Data Quality & Methodology"):
         dup_prs = int(base_df["pr_number"].duplicated().sum())
         missing_merged = int(base_df["merged_dt"].isna().sum())
@@ -888,6 +933,7 @@ def main() -> None:
             f"* **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.\n"
             f"* **Conservative check scope:** Branch-protection rules were inaccessible (HTTP 403) without admin access, so all reported check runs and external commit statuses are evaluated rather than only required checks."
         )
+        # Only display extract manifest stats when the saved manifest window covers this dataset.
         if manifest:
             m_start = manifest.get("start")
             m_end = manifest.get("end")
@@ -922,5 +968,6 @@ def main() -> None:
             )
 
 
+# Execute main() only when invoked as a script (by Streamlit), not when imported by pytest.
 if __name__ == "__main__":
     main()

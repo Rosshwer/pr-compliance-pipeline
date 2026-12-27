@@ -67,6 +67,8 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
         # Plain COMMENTED reviews are ignored so a follow-up comment doesn't erase an approval.
         # DISMISSED overwrites an earlier verdict to clear it without adding an approval.
         if rev.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            # Separate bot verdicts from human verdicts so Strict mode stays untouched while
+            # the dashboard's relaxed policy toggle can still read bot approvals on demand.
             if is_bot(user):
                 valid_bot_reviews[reviewer] = rev
             else:
@@ -96,10 +98,13 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
 
     for rev in valid_bot_reviews.values():
         if rev.get("state") == "APPROVED" and rev.get("commit_id") == head_sha:
+            # Formal bot approval matching the exact final commit merged into the branch.
             bot_approver_count += 1
         elif rev.get("state") == "APPROVED" and rev.get("commit_id") != head_sha:
+            # Bot approved an earlier commit before later pushes updated head_sha.
             bot_approved_on_older_commit = True
         elif rev.get("state") == "CHANGES_REQUESTED":
+            # Recorded for transparency; never retroactively fails a PR that passed Strict mode.
             bot_has_unresolved_changes_requested = True
 
     # Strict review verdict: >= 1 valid human approval on head_sha AND zero unresolved human change requests.
@@ -236,9 +241,12 @@ def _merged_utc_date(bundle: dict) -> date | None:
     merged_at = (bundle.get("pr") or {}).get("merged_at")
     if not merged_at:
         return None
+    # Parse ISO-8601 timestamp (normalizing trailing "Z" to explicit "+00:00" UTC offset).
     dt = datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
     if dt.tzinfo is None:
+        # Treat timezone-naive strings as already being in UTC date terms.
         return dt.date()
+    # Convert non-UTC offsets (e.g. "+02:00") to UTC before extracting the calendar date.
     return dt.astimezone(timezone.utc).date()
 
 
@@ -249,12 +257,14 @@ def run_transform(
     end: date | None = None,
 ) -> list[dict]:
     """Read raw PR files, optionally filter by inclusive UTC merge date, and save records."""
+    # Guard against inverted date ranges before scanning raw files.
     if start and end and start > end:
         raise ValueError(f"Start date ({start}) cannot be after end date ({end}).")
 
     # Find every saved pr_*.json file in raw_dir and sort them in predictable order.
     pr_files = sorted(Path(raw_dir).glob("pr_*.json"))
 
+    # Only filter by UTC merge date when at least one bound (start or end) is supplied.
     filtering = start is not None or end is not None
     records = []
     skipped_out_of_window = 0
@@ -263,6 +273,7 @@ def run_transform(
         bundle = read_json(path)
         if filtering:
             merged_date = _merged_utc_date(bundle)
+            # Exclude PRs with missing timestamps or merge dates outside [start, end] inclusive.
             if (
                 merged_date is None
                 or (start is not None and merged_date < start)
@@ -308,6 +319,7 @@ def main():
     )
     args = parser.parse_args()
 
+    # Report CLI-friendly usage error if --start falls after --end.
     if args.start and args.end and args.start > args.end:
         parser.error("--start cannot be after --end.")
 
