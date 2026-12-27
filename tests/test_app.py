@@ -1,9 +1,13 @@
 """Unit tests for Task 5 - src/app.py helper functions."""
-from datetime import date
 
+# --- Built-in Python library imports ---
+from datetime import date  # Fixed UTC dates for filter and preset assertions
+
+# --- Third-party libraries ---
 import pandas as pd
 import pytest
 
+# --- Module and helpers under test ---
 from src.app import (
     POLICY_BOT_REVIEWS,
     POLICY_SELF_MERGE,
@@ -62,6 +66,7 @@ def _make_record(**overrides) -> dict:
 
 
 def test_load_compliance_data_prefers_parquet_and_falls_back_to_json(tmp_path):
+    """Loader reads JSON when Parquet is absent, and prefers Parquet when both exist."""
     parquet_path = tmp_path / "pr_compliance.parquet"
     json_path = tmp_path / "pr_compliance.json"
 
@@ -77,11 +82,13 @@ def test_load_compliance_data_prefers_parquet_and_falls_back_to_json(tmp_path):
 
 
 def test_load_compliance_data_missing_raises(tmp_path):
+    """Missing both Parquet and JSON raises an actionable FileNotFoundError."""
     with pytest.raises(FileNotFoundError, match="No processed PR compliance dataset found"):
         load_compliance_data(tmp_path / "missing.parquet", tmp_path / "missing.json")
 
 
 def test_load_manifest_present_and_missing(tmp_path):
+    """Manifest loader returns None when absent and parsed dict when present."""
     mp = tmp_path / "manifest.json"
     assert load_manifest(mp) is None
 
@@ -90,6 +97,7 @@ def test_load_manifest_present_and_missing(tmp_path):
 
 
 def test_filter_prs_date_status_bots_authors_and_search():
+    """Verify date, status, bot-author, author multiselect, and literal text search filters."""
     df = prepare_dataframe(pd.DataFrame([
         _make_record(
             pr_number=1,
@@ -134,6 +142,7 @@ def test_filter_prs_date_status_bots_authors_and_search():
 
 
 def test_compute_kpis_populated_and_empty():
+    """KPI calculator computes exact rates/medians and returns zeros safely on empty slices."""
     df = pd.DataFrame([
         _make_record(pr_number=1, time_to_merge_hours=2.0),
         _make_record(
@@ -168,6 +177,7 @@ def test_compute_kpis_populated_and_empty():
 
 
 def test_build_time_bucket_table_utc_order_and_modes():
+    """Time chart table uses single-line chronological UTC labels for 6-hour and daily modes."""
     df_short = pd.DataFrame([
         _make_record(pr_number=1, merged_at="2026-12-12T13:00:00Z", compliant=True),
         _make_record(pr_number=2, merged_at="2026-12-13T07:00:00Z", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
@@ -188,6 +198,7 @@ def test_build_time_bucket_table_utc_order_and_modes():
 
 
 def test_build_control_breakdown_and_top_authors():
+    """Verify 6-row control breakdown (3 controls x Pass/Fail) and ranked top-authors table."""
     df = pd.DataFrame([
         _make_record(pr_number=1, author="alice", compliant=False, checks_passed=False, failed_checks=["pytest"], failed_check_count=1),
         _make_record(pr_number=2, author="alice", compliant=False, review_passed=False, approver_count=0),
@@ -212,6 +223,7 @@ def test_build_control_breakdown_and_top_authors():
 
 
 def test_build_pr_display_table_sorting_and_empty():
+    """Display table sorts newest merge first, formats failure reasons, and handles empty input."""
     df = pd.DataFrame([
         _make_record(pr_number=10, merged_at="2026-12-12T02:00:00Z", compliant=True),
         _make_record(
@@ -235,6 +247,7 @@ def test_build_pr_display_table_sorting_and_empty():
 
 
 def test_build_day_presets_scopes_to_loaded_window():
+    """Quick-range preset buttons adapt to 1-day, 7-day, non-standard (10-day), and 30-day spans."""
     opts1, def1, unavail1, span1 = build_day_presets(date(2026, 12, 13), date(2026, 12, 13))
     assert (opts1, def1, unavail1, span1) == (["1D", "Custom"], "1D", ["7D", "14D", "30D"], 1)
 
@@ -249,6 +262,7 @@ def test_build_day_presets_scopes_to_loaded_window():
 
 
 def test_resolve_preset_range_clamps_to_loaded_bounds():
+    """Presets clamp their start date so they never extend earlier than min_date."""
     min_d, max_d = date(2026, 12, 7), date(2026, 12, 13)
     assert resolve_preset_range("1D", min_d, max_d) == (date(2026, 12, 13), date(2026, 12, 13))
     assert resolve_preset_range("7D", min_d, max_d) == (date(2026, 12, 7), date(2026, 12, 13))
@@ -257,6 +271,7 @@ def test_resolve_preset_range_clamps_to_loaded_bounds():
 
 
 def test_find_missing_dates_detects_gaps():
+    """Gap detector lists UTC dates inside the selected span with zero merged PRs."""
     df = prepare_dataframe(pd.DataFrame([
         _make_record(pr_number=1, merged_at="2026-12-13T10:00:00Z"),
         _make_record(pr_number=2, merged_at="2026-12-17T08:00:00Z"),
@@ -270,6 +285,7 @@ def test_find_missing_dates_detects_gaps():
 
 
 def test_apply_strictness_policy_progression_and_guardrails():
+    """Verify cumulative relaxation across Strict -> Self-Merge -> Bot Reviews while keeping CR/checks strict."""
     df = pd.DataFrame([
         # 1: Human approved -> passes everywhere
         _make_record(pr_number=1),
@@ -328,6 +344,7 @@ def test_apply_strictness_policy_progression_and_guardrails():
 
 
 def test_apply_strictness_policy_and_has_bot_review_data_without_bot_columns():
+    """Older processed files without bot-review columns still load and allow self-merge overrides."""
     legacy = pd.DataFrame([
         _make_record(pr_number=1, approver_count=0, self_merged_without_review=True, review_passed=False, compliant=False),
         _make_record(pr_number=2, approver_count=0, review_passed=False, compliant=False),
@@ -341,6 +358,7 @@ def test_apply_strictness_policy_and_has_bot_review_data_without_bot_columns():
 
 
 def test_summarize_policy_impact_and_filter_integration():
+    """Impact counters never double-count PRs that are both self-merged and bot-approved."""
     df = pd.DataFrame([
         _make_record(pr_number=1),
         # Self-merged AND bot-approved -> counted once under self_merge_overrides (no double count)
@@ -377,6 +395,7 @@ def test_summarize_policy_impact_and_filter_integration():
 
 
 def test_policy_failure_reasons_updated_for_relaxed_modes():
+    """Failure reason text reflects relaxed review rules without dropping check failure details."""
     df = pd.DataFrame([
         _make_record(
             pr_number=1,

@@ -1,15 +1,19 @@
 """Unit tests for Task 6 - main.py CLI entry point."""
 
-from datetime import date
-from pathlib import Path
-from unittest.mock import patch
+# --- Built-in Python library imports ---
+from datetime import date          # Fixed calendar dates for deterministic range assertions
+from pathlib import Path           # Cross-platform temporary path checks
+from unittest.mock import patch    # Replaces pipeline stages / launcher during isolated CLI tests
 
+# --- Third-party test runner ---
 import pytest
 
+# --- Module under test ---
 import main
 
 
 def test_parse_args_defaults():
+    """Verify default CLI flag values when invoked with no arguments."""
     args = main.parse_args([])
     assert args.repo == "home-assistant/core"
     assert args.days == 7
@@ -27,26 +31,28 @@ def test_parse_args_defaults():
 @pytest.mark.parametrize(
     "bad_argv",
     [
-        ["--repo", "no-slash"],
-        ["--repo", "a/b/c"],
-        ["--repo", "owner/"],
-        ["--repo", "owner/my repo"],
-        ["--days", "0"],
-        ["--days", "31"],
-        ["--chunk-days", "0"],
-        ["--limit", "0"],
-        ["--start", "2026-12-15", "--end", "2026-12-12"],
-        ["--start", "2026-11-01", "--end", "2026-12-05"],
-        ["--skip-extract", "--skip-transform", "--skip-report"],
+        ["--repo", "no-slash"],                               # Missing owner/repo separator
+        ["--repo", "a/b/c"],                                  # Extra slash segment
+        ["--repo", "owner/"],                                 # Empty repo name
+        ["--repo", "owner/my repo"],                          # Whitespace in repo slug
+        ["--days", "0"],                                      # Below 1-day minimum
+        ["--days", "31"],                                     # Exceeds 30-day maximum
+        ["--chunk-days", "0"],                                # Chunk size must be >= 1
+        ["--limit", "0"],                                     # Limit must be >= 1
+        ["--start", "2026-12-15", "--end", "2026-12-12"],     # Inverted dates
+        ["--start", "2026-11-01", "--end", "2026-12-05"],     # Span exceeds 30 days
+        ["--skip-extract", "--skip-transform", "--skip-report"],  # Nothing left to run
     ],
 )
 def test_parse_args_rejects_invalid_values(bad_argv):
+    """Argparse validation errors should exit immediately with code 2."""
     with pytest.raises(SystemExit) as exc_info:
         main.parse_args(bad_argv)
     assert exc_info.value.code == 2
 
 
 def test_resolve_date_range_days_and_explicit():
+    """Check inclusive --days math and explicit --start/--end override behavior."""
     args_days = main.parse_args(["--days", "3"])
     assert main.resolve_date_range(args_days, today=date(2026, 12, 18)) == (
         date(2026, 12, 16),
@@ -61,12 +67,14 @@ def test_resolve_date_range_days_and_explicit():
 
 
 def test_resolve_date_range_future_start_raises():
+    """Starting after today (implicit --end) must raise ValueError."""
     args = main.parse_args(["--start", "2026-12-25"])
     with pytest.raises(ValueError, match="cannot be after"):
         main.resolve_date_range(args, today=date(2026, 12, 18))
 
 
 def test_build_paths_uses_double_underscore_slug():
+    """Repo slugs swap '/' for '__' so paths stay flat and Windows-safe."""
     paths = main.build_paths("org/demo-repo", "r", "d", "rep")
     assert paths["prs_dir"] == Path("r/org__demo-repo/prs")
     assert paths["manifest_path"] == Path("r/org__demo-repo/manifest.json")
@@ -74,10 +82,12 @@ def test_build_paths_uses_double_underscore_slug():
 
 
 def test_main_runs_all_three_stages_in_order(tmp_path):
+    """End-to-end orchestration check with mocked extract/transform/report stages."""
     calls = []
 
     def fake_extract(**kwargs):
         calls.append(("extract", kwargs))
+        # Create minimal raw files expected by Stage 2 and Stage 3 existence checks.
         repo_dir = Path(kwargs["out_root"]) / kwargs["repo"].replace("/", "__")
         (repo_dir / "prs").mkdir(parents=True, exist_ok=True)
         (repo_dir / "prs" / "pr_1.json").write_text("{}", encoding="utf-8")
@@ -92,6 +102,7 @@ def test_main_runs_all_three_stages_in_order(tmp_path):
 
     def fake_transform(**kwargs):
         calls.append(("transform", kwargs))
+        # Create processed JSON expected by Stage 3 existence check.
         out = Path(kwargs["out_path"])
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("[{}]", encoding="utf-8")
@@ -118,6 +129,7 @@ def test_main_runs_all_three_stages_in_order(tmp_path):
             "--refresh",
         ])
 
+    # Confirm exact call order and forwarded keyword arguments across all 3 stages.
     assert rc == 0
     assert [name for name, _ in calls] == ["extract", "transform", "report"]
     assert calls[0][1] == {
@@ -144,6 +156,7 @@ def test_main_runs_all_three_stages_in_order(tmp_path):
 
 
 def test_main_missing_raw_files_stops_before_transform(tmp_path):
+    """Offline run without cached PR JSON must return exit code 1 before transform."""
     with patch.object(main, "run_transform") as mock_transform:
         rc = main.main([
             "--skip-extract",
@@ -157,6 +170,7 @@ def test_main_missing_raw_files_stops_before_transform(tmp_path):
 
 
 def test_main_missing_processed_json_stops_before_report(tmp_path):
+    """Skipping both extract and transform without processed JSON must return exit code 1."""
     with patch.object(main, "run_report") as mock_report:
         rc = main.main([
             "--skip-extract",
@@ -170,6 +184,7 @@ def test_main_missing_processed_json_stops_before_report(tmp_path):
 
 
 def test_main_passes_none_manifest_when_absent_and_respects_skip_report(tmp_path):
+    """Missing manifest passes None cleanly, and --skip-report prevents report execution."""
     proc_dir = tmp_path / "proc"
     proc_dir.mkdir(parents=True)
     (proc_dir / "pr_compliance.json").write_text("[{}]", encoding="utf-8")
@@ -212,6 +227,7 @@ def test_main_passes_none_manifest_when_absent_and_respects_skip_report(tmp_path
 
 
 def test_skip_extract_uses_manifest_window_when_no_dates_given(tmp_path):
+    """Offline re-runs reuse manifest.json's saved window and pass manifest stats to report."""
     repo_dir = tmp_path / "raw" / "org__demo"
     (repo_dir / "prs").mkdir(parents=True)
     (repo_dir / "prs" / "pr_1.json").write_text("{}", encoding="utf-8")
@@ -247,6 +263,7 @@ def test_skip_extract_uses_manifest_window_when_no_dates_given(tmp_path):
 
 
 def test_skip_extract_explicit_dates_override_and_drop_mismatched_manifest(tmp_path):
+    """Explicit offline dates override manifest.json and omit mismatched manifest stats."""
     repo_dir = tmp_path / "raw" / "org__demo"
     (repo_dir / "prs").mkdir(parents=True)
     (repo_dir / "prs" / "pr_1.json").write_text("{}", encoding="utf-8")
@@ -286,6 +303,7 @@ def test_skip_extract_explicit_dates_override_and_drop_mismatched_manifest(tmp_p
 
 
 def test_resolve_date_range_accepts_30_days_and_rejects_31():
+    """Confirm the exact 30-day inclusive boundary passes while wider spans raise."""
     args_30 = main.parse_args(["--days", "30"])
     assert main.resolve_date_range(args_30, today=date(2026, 12, 30)) == (
         date(2026, 12, 1),
@@ -298,6 +316,7 @@ def test_resolve_date_range_accepts_30_days_and_rejects_31():
 
 
 def test_prompt_for_run_options_defaults_and_custom_validation():
+    """Simulate interactive terminal answers for defaults, validation retries, and cancellation."""
     # Pressing Enter everywhere selects home-assistant/core, pull mode, 7 days
     answers_default = iter(["", "", ""])
     res = main.prompt_for_run_options(main.parse_args([]), input_fn=lambda _: next(answers_default))
@@ -328,6 +347,7 @@ def test_prompt_for_run_options_defaults_and_custom_validation():
 
 
 def test_prompt_for_run_options_offline_manifest_default():
+    """Choosing offline mode + option 1 clears start/end so manifest.json is used."""
     answers = iter(["", "2", "1"])
     res = main.prompt_for_run_options(main.parse_args([]), input_fn=lambda _: next(answers))
     assert res is not None
@@ -337,12 +357,14 @@ def test_prompt_for_run_options_offline_manifest_default():
 
 
 def test_prompt_launch_dashboard():
+    """Blank Enter and 'y' launch the dashboard; 'n' declines."""
     assert main.prompt_launch_dashboard(input_fn=lambda _: "") is True
     assert main.prompt_launch_dashboard(input_fn=lambda _: "y") is True
     assert main.prompt_launch_dashboard(input_fn=lambda _: "n") is False
 
 
 def test_main_launch_dashboard_flag_invokes_launcher(tmp_path):
+    """Passing --launch-dashboard invokes launch_dashboard() after pipeline completion."""
     proc_dir = tmp_path / "proc"
     proc_dir.mkdir(parents=True)
     (proc_dir / "pr_compliance.json").write_text("[{}]", encoding="utf-8")
