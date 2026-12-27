@@ -5,6 +5,10 @@ import pandas as pd
 import pytest
 
 from src.app import (
+    POLICY_BOT_REVIEWS,
+    POLICY_SELF_MERGE,
+    POLICY_STRICT,
+    apply_strictness_policy,
     build_control_breakdown_table,
     build_day_presets,
     build_pr_display_table,
@@ -13,10 +17,12 @@ from src.app import (
     compute_kpis,
     filter_prs,
     find_missing_dates,
+    has_bot_review_data,
     load_compliance_data,
     load_manifest,
     prepare_dataframe,
     resolve_preset_range,
+    summarize_policy_impact,
 )
 from src.utils import write_json
 
@@ -39,6 +45,9 @@ def _make_record(**overrides) -> dict:
         "has_unresolved_changes_requested": False,
         "approved_on_older_commit": False,
         "self_merged_without_review": False,
+        "bot_approver_count": 0,
+        "bot_has_unresolved_changes_requested": False,
+        "bot_approved_on_older_commit": False,
         "checks_passed": True,
         "total_checks": 5,
         "passed_checks": 5,
@@ -258,3 +267,141 @@ def test_find_missing_dates_detects_gaps():
         date(2026, 12, 16),
     ]
     assert find_missing_dates(df, date(2026, 12, 13), date(2026, 12, 13)) == []
+
+
+def test_apply_strictness_policy_progression_and_guardrails():
+    df = pd.DataFrame([
+        # 1: Human approved -> passes everywhere
+        _make_record(pr_number=1),
+        # 2: Self-merged without review, no CR -> fails Strict, passes Self-Merge & Bot
+        _make_record(pr_number=2, approver_count=0, self_merged_without_review=True, review_passed=False, compliant=False),
+        # 3: Self-merged WITH unresolved human CR -> fails everywhere
+        _make_record(
+            pr_number=3,
+            approver_count=0,
+            self_merged_without_review=True,
+            has_unresolved_changes_requested=True,
+            review_passed=False,
+            compliant=False,
+        ),
+        # 4: Bot approved head_sha, not self-merged -> passes only Bot mode
+        _make_record(pr_number=4, approver_count=0, bot_approver_count=1, review_passed=False, compliant=False),
+        # 5: Bot approved head_sha, checks FAILED -> review passes in Bot mode, overall stays non-compliant
+        _make_record(
+            pr_number=5,
+            approver_count=0,
+            bot_approver_count=1,
+            review_passed=False,
+            checks_passed=False,
+            failed_checks=["pytest"],
+            failed_check_count=1,
+            compliant=False,
+        ),
+        # 6: Bot approved older commit only -> fails everywhere
+        _make_record(
+            pr_number=6,
+            approver_count=0,
+            bot_approved_on_older_commit=True,
+            review_passed=False,
+            compliant=False,
+        ),
+    ])
+
+    strict_df = apply_strictness_policy(df, POLICY_STRICT)
+    assert list(strict_df[strict_df["compliant"]]["pr_number"]) == [1]
+
+    self_df = apply_strictness_policy(df, POLICY_SELF_MERGE)
+    assert list(self_df[self_df["compliant"]]["pr_number"]) == [1, 2]
+    assert list(self_df[self_df["review_passed"]]["pr_number"]) == [1, 2]
+
+    bot_df = apply_strictness_policy(df, POLICY_BOT_REVIEWS)
+    assert list(bot_df[bot_df["compliant"]]["pr_number"]) == [1, 2, 4]
+    assert list(bot_df[bot_df["review_passed"]]["pr_number"]) == [1, 2, 4, 5]
+    assert bot_df[bot_df["pr_number"] == 6].iloc[0]["failure_reason"] == "Review: bot approved on older commit only"
+
+    # Switching back to Strict is idempotent
+    roundtrip = apply_strictness_policy(bot_df, POLICY_STRICT)
+    assert list(roundtrip[roundtrip["compliant"]]["pr_number"]) == [1]
+
+    with pytest.raises(ValueError, match="Unknown strictness policy"):
+        apply_strictness_policy(df, "InvalidMode")
+
+
+def test_apply_strictness_policy_and_has_bot_review_data_without_bot_columns():
+    legacy = pd.DataFrame([
+        _make_record(pr_number=1, approver_count=0, self_merged_without_review=True, review_passed=False, compliant=False),
+        _make_record(pr_number=2, approver_count=0, review_passed=False, compliant=False),
+    ]).drop(columns=["bot_approver_count", "bot_has_unresolved_changes_requested", "bot_approved_on_older_commit"])
+
+    assert has_bot_review_data(legacy) is False
+    assert has_bot_review_data(pd.DataFrame([_make_record()])) is True
+
+    relaxed = apply_strictness_policy(legacy, POLICY_BOT_REVIEWS)
+    assert list(relaxed[relaxed["compliant"]]["pr_number"]) == [1]
+
+
+def test_summarize_policy_impact_and_filter_integration():
+    df = pd.DataFrame([
+        _make_record(pr_number=1),
+        # Self-merged AND bot-approved -> counted once under self_merge_overrides (no double count)
+        _make_record(
+            pr_number=2,
+            approver_count=0,
+            self_merged_without_review=True,
+            bot_approver_count=1,
+            review_passed=False,
+            compliant=False,
+        ),
+        # Bot-approved only, checks fail -> review flips, overall compliance does not
+        _make_record(
+            pr_number=3,
+            approver_count=0,
+            bot_approver_count=1,
+            review_passed=False,
+            checks_passed=False,
+            failed_checks=["lint"],
+            failed_check_count=1,
+            compliant=False,
+        ),
+    ])
+
+    bot_df = apply_strictness_policy(df, POLICY_BOT_REVIEWS)
+    impact = summarize_policy_impact(bot_df, POLICY_BOT_REVIEWS)
+    assert impact == {
+        "review_flipped": 2,
+        "compliant_flipped": 1,
+        "self_merge_overrides": 1,
+        "bot_review_overrides": 1,
+    }
+    assert list(filter_prs(bot_df, status="Non-compliant")["pr_number"]) == [3]
+
+
+def test_policy_failure_reasons_updated_for_relaxed_modes():
+    df = pd.DataFrame([
+        _make_record(
+            pr_number=1,
+            approver_count=0,
+            self_merged_without_review=True,
+            has_unresolved_changes_requested=True,
+            review_passed=False,
+            compliant=False,
+        ),
+        _make_record(
+            pr_number=2,
+            approver_count=0,
+            review_passed=False,
+            checks_passed=False,
+            failed_checks=["pytest"],
+            failed_check_count=1,
+            compliant=False,
+        ),
+    ])
+
+    self_df = apply_strictness_policy(df, POLICY_SELF_MERGE)
+    assert self_df[self_df["pr_number"] == 1].iloc[0]["failure_reason"] == "Review: unresolved change request"
+
+    bot_df = apply_strictness_policy(df, POLICY_BOT_REVIEWS)
+    assert (
+        bot_df[bot_df["pr_number"] == 2].iloc[0]["failure_reason"]
+        == "Review: no qualifying human or bot approval; Checks: 1 failed (pytest)"
+    )

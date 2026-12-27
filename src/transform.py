@@ -51,22 +51,26 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
     # Sort ascending by UTC timestamp string so newer reviews naturally overwrite older ones below.
     pre_merge_reviews.sort(key=lambda rev: rev["submitted_at"])
 
-    # STEP 2: Track each eligible human reviewer's latest decisive review.
-    # Dictionary shape: { "reviewer_username": latest_decisive_review_dict }
+    # STEP 2: Track each eligible human reviewer's (and separately each bot reviewer's)
+    # latest decisive review. Dictionary shape: { "reviewer_username": latest_decisive_review_dict }
     valid_reviews = {}
+    valid_bot_reviews = {}
     for rev in pre_merge_reviews:
         user = rev.get("user") or {}
         reviewer = user.get("login")
 
-        # Skip missing accounts, bots (e.g. Copilot), and the PR author reviewing themselves.
-        if not reviewer or is_bot(user) or reviewer == author:
+        # Skip missing accounts and the PR author reviewing themselves.
+        if not reviewer or reviewer == author:
             continue
 
         # Only decisive verdicts update a reviewer's slot.
         # Plain COMMENTED reviews are ignored so a follow-up comment doesn't erase an approval.
         # DISMISSED overwrites an earlier verdict to clear it without adding an approval.
         if rev.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
-            valid_reviews[reviewer] = rev
+            if is_bot(user):
+                valid_bot_reviews[reviewer] = rev
+            else:
+                valid_reviews[reviewer] = rev
 
     # STEP 3: Tally final states across distinct human reviewers.
     approver_count = 0
@@ -85,7 +89,20 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
             # Any unresolved CHANGES_REQUESTED acts as a blocker even if others approved.
             has_unresolved_changes_requested = True
 
-    # Final review verdict: >= 1 valid approval on head_sha AND zero unresolved change requests.
+    # STEP 4: Tally final states across distinct bot reviewers (for relaxed dashboard modes only).
+    bot_approver_count = 0
+    bot_has_unresolved_changes_requested = False
+    bot_approved_on_older_commit = False
+
+    for rev in valid_bot_reviews.values():
+        if rev.get("state") == "APPROVED" and rev.get("commit_id") == head_sha:
+            bot_approver_count += 1
+        elif rev.get("state") == "APPROVED" and rev.get("commit_id") != head_sha:
+            bot_approved_on_older_commit = True
+        elif rev.get("state") == "CHANGES_REQUESTED":
+            bot_has_unresolved_changes_requested = True
+
+    # Strict review verdict: >= 1 valid human approval on head_sha AND zero unresolved human change requests.
     review_passed = (approver_count >= 1) and (not has_unresolved_changes_requested)
 
     # Diagnostic flag: True when a known author merged their own PR with zero valid approvals.
@@ -100,6 +117,9 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
         "has_unresolved_changes_requested": has_unresolved_changes_requested,
         "approved_on_older_commit": approved_on_older_commit,
         "self_merged_without_review": self_merged_without_review,
+        "bot_approver_count": bot_approver_count,
+        "bot_has_unresolved_changes_requested": bot_has_unresolved_changes_requested,
+        "bot_approved_on_older_commit": bot_approved_on_older_commit,
     }
 
 
