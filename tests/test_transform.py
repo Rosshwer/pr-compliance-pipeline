@@ -19,6 +19,7 @@ from src.utils import write_json
 
 def make_bundle(
     number=101,
+    repo="o/r",
     author="alice",
     author_type="User",
     merged_by="bob",
@@ -42,7 +43,7 @@ def make_bundle(
             "created_at": created_at,
             "merged_at": merged_at,
             "head": {"sha": head_sha},
-            "html_url": f"https://github.com/home-assistant/core/pull/{number}",
+            "html_url": f"https://github.com/{repo}/pull/{number}",
         },
         "reviews": reviews or [],
         "check_runs": check_runs or [],
@@ -137,6 +138,102 @@ def test_post_merge_review_is_ignored():
     res = evaluate_reviews(make_bundle()["pr"], revs)
     assert res["approver_count"] == 0
     assert res["review_passed"] is False
+
+
+def test_review_timestamps_handle_fractional_seconds_offsets_and_id_tiebreaker():
+    """Compare reviews as UTC datetimes, break ties by id, and match logins case-insensitively."""
+    # Fractional second after merge ('.' < 'Z' in ASCII, so raw string comparison would fail).
+    res_frac = evaluate_reviews(
+        make_bundle(merged_at="2026-12-10T12:00:00Z")["pr"],
+        [{
+            "id": 1,
+            "user": {"login": "bob", "type": "User"},
+            "state": "APPROVED",
+            "submitted_at": "2026-12-10T12:00:00.500Z",
+            "commit_id": "sha_head",
+        }],
+    )
+    assert res_frac["approver_count"] == 0
+    assert res_frac["review_passed"] is False
+
+    # Non-UTC offsets: 13:30+02:00 == 11:30Z (included); 14:30+02:00 == 12:30Z (excluded).
+    res_tz = evaluate_reviews(
+        make_bundle(merged_at="2026-12-10T12:00:00Z")["pr"],
+        [
+            {
+                "id": 1,
+                "user": {"login": "bob", "type": "User"},
+                "state": "APPROVED",
+                "submitted_at": "2026-12-10T13:30:00+02:00",
+                "commit_id": "sha_head",
+            },
+            {
+                "id": 2,
+                "user": {"login": "carol", "type": "User"},
+                "state": "CHANGES_REQUESTED",
+                "submitted_at": "2026-12-10T14:30:00+02:00",
+                "commit_id": "sha_head",
+            },
+        ],
+    )
+    assert res_tz["approver_count"] == 1
+    assert res_tz["has_unresolved_changes_requested"] is False
+    assert res_tz["review_passed"] is True
+
+    # Identical timestamp: higher numeric review id wins regardless of input list order.
+    res_tie = evaluate_reviews(
+        make_bundle()["pr"],
+        [
+            {
+                "id": 20,
+                "user": {"login": "bob", "type": "User"},
+                "state": "CHANGES_REQUESTED",
+                "submitted_at": "2026-12-10T11:00:00Z",
+                "commit_id": "sha_head",
+            },
+            {
+                "id": 10,
+                "user": {"login": "bob", "type": "User"},
+                "state": "APPROVED",
+                "submitted_at": "2026-12-10T11:00:00Z",
+                "commit_id": "sha_head",
+            },
+        ],
+    )
+    assert res_tie["approver_count"] == 0
+    assert res_tie["has_unresolved_changes_requested"] is True
+    assert res_tie["review_passed"] is False
+
+    # Case-insensitive author self-review, self-merge detection, and reviewer slot merging.
+    res_case = evaluate_reviews(
+        make_bundle(author="Alice", merged_by="alice")["pr"],
+        [
+            {
+                "id": 1,
+                "user": {"login": "alice", "type": "User"},
+                "state": "APPROVED",
+                "submitted_at": "2026-12-10T10:30:00Z",
+                "commit_id": "sha_head",
+            },
+            {
+                "id": 2,
+                "user": {"login": "Bob", "type": "User"},
+                "state": "APPROVED",
+                "submitted_at": "2026-12-10T11:00:00Z",
+                "commit_id": "sha_head",
+            },
+            {
+                "id": 3,
+                "user": {"login": "bob", "type": "User"},
+                "state": "CHANGES_REQUESTED",
+                "submitted_at": "2026-12-10T11:05:00Z",
+                "commit_id": "sha_head",
+            },
+        ],
+    )
+    assert res_case["approver_count"] == 0
+    assert res_case["has_unresolved_changes_requested"] is True
+    assert res_case["self_merged_without_review"] is True
 
 
 def test_author_self_approval_ignored():
@@ -287,13 +384,37 @@ def test_check_reruns_deduplicated_by_highest_id():
     assert res["checks_passed"] is True
 
 
+def test_check_run_none_id_and_duplicate_named_statuses():
+    """id=None check runs never crash, and duplicate named commit statuses keep the newest entry."""
+    runs = [
+        {"id": None, "name": "pytest", "status": "completed", "conclusion": "failure"},
+        {"id": 5, "name": "pytest", "status": "completed", "conclusion": "success"},
+        {"id": None, "name": "pytest", "status": "completed", "conclusion": "failure"},
+    ]
+    statuses = [
+        # Newer timestamp wins even when placed before the older entry.
+        {"id": 2, "context": "codecov/project", "state": "success", "updated_at": "2026-12-10T11:30:00Z"},
+        {"id": 1, "context": "codecov/project", "state": "pending", "updated_at": "2026-12-10T11:00:00Z"},
+        # Same timestamp breaks ties by numeric id.
+        {"id": 3, "context": "lint/status", "state": "failure", "updated_at": "2026-12-10T11:10:00Z"},
+        {"id": 4, "context": "lint/status", "state": "success", "updated_at": "2026-12-10T11:10:00Z"},
+    ]
+    res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": statuses})
+    assert res["had_check_reruns"] is True
+    assert res["total_checks"] == 3
+    assert res["passed_checks"] == 3
+    assert res["failed_checks"] == []
+    assert res["failed_check_count"] == 0
+    assert res["checks_passed"] is True
+
+
 def test_combined_status_pending_or_failure_fails():
     """Non-success legacy commit statuses (e.g., pending) fail the checks control."""
     runs = [{"id": 1, "name": "pytest", "status": "completed", "conclusion": "success"}]
-    statuses = [{"context": "ha-bot", "state": "pending"}]
+    statuses = [{"context": "ci-bot", "state": "pending"}]
     res = evaluate_checks(make_bundle()["pr"], runs, {"statuses": statuses})
     assert res["total_checks"] == 2
-    assert res["failed_checks"] == ["ha-bot"]
+    assert res["failed_checks"] == ["ci-bot"]
     assert res["failed_check_count"] == 1
     assert res["checks_passed"] is False
 
@@ -359,6 +480,38 @@ def test_run_transform_filters_by_inclusive_utc_date_window(tmp_path):
 
     unfiltered = run_transform(raw_dir=str(raw_dir), out_path=str(out_path))
     assert [r["pr_number"] for r in unfiltered] == [1, 2, 3, 4, 5]
+
+
+def test_run_transform_sorts_numerically_and_resolves_repo_dirs(tmp_path):
+    """Sort pr_*.json numerically, auto-detect single repo dirs, and reject ambiguous roots."""
+    raw_root = tmp_path / "raw"
+    out_path = tmp_path / "out.json"
+
+    # Empty raw_root cannot auto-detect a repo directory.
+    with pytest.raises(FileNotFoundError, match="No raw PR directories"):
+        run_transform(out_path=str(out_path), raw_root=raw_root)
+
+    # Passing both raw_dir and repo is rejected explicitly.
+    with pytest.raises(ValueError, match="not both"):
+        run_transform(raw_dir=raw_root, repo="o/r", out_path=str(out_path))
+
+    # Populate one repo with pr_10 and pr_2 to verify numeric sorting (2 before 10).
+    write_json(raw_root / "o__r" / "prs" / "pr_10.json", make_bundle(number=10))
+    write_json(raw_root / "o__r" / "prs" / "pr_2.json", make_bundle(number=2))
+
+    auto_records = run_transform(out_path=str(out_path), raw_root=raw_root)
+    assert [r["pr_number"] for r in auto_records] == [2, 10]
+
+    by_repo = run_transform(out_path=str(out_path), repo="o/r", raw_root=raw_root)
+    assert [r["pr_number"] for r in by_repo] == [2, 10]
+
+    # Missing prs/ folder for an explicit repo (e.g., 0-PR extract) returns [].
+    assert run_transform(out_path=str(out_path), repo="empty/repo", raw_root=raw_root) == []
+
+    # Adding a second repo makes auto-detection ambiguous and raises ValueError.
+    write_json(raw_root / "other__r" / "prs" / "pr_1.json", make_bundle(number=1, repo="other/r"))
+    with pytest.raises(ValueError, match="Multiple raw PR directories"):
+        run_transform(out_path=str(out_path), raw_root=raw_root)
 
 
 def test_run_transform_rejects_reversed_dates(tmp_path):

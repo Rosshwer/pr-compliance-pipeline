@@ -1,21 +1,97 @@
 """Task 3 - Transform: apply compliance rules to raw PR JSON files."""
 
 # --- Built-in Python library imports ---
-import argparse                                # Parses command-line flags like --raw-dir and --out
+import argparse                                # Parses command-line flags like --repo, --raw-dir, and --out
 import logging                                 # Writes timestamped status logs (INFO/WARNING/ERROR)
 from datetime import date, datetime, timezone  # Converts timestamp strings and handles UTC date filtering
 from pathlib import Path                       # Handles file paths cleanly across Windows, Mac, and Linux
 
-# --- Project helper imports (from src/utils.py) ---
-from src.utils import read_json, setup_logging, write_json
+# --- Project helpers and shared defaults (from src/utils.py) ---
+from src.utils import (
+    DEFAULT_COMPLIANCE_JSON,
+    DEFAULT_RAW_ROOT,
+    is_valid_repo,
+    raw_prs_dir,
+    read_json,
+    setup_logging,
+    write_json,
+)
 
 # Create a logger instance tagged with this file's module name (__name__).
 # Shows which pipeline stage emitted each log message when run together in main.py.
 log = logging.getLogger(__name__)
 
 # Set of GitHub check-run conclusions treated as passing.
-# "skipped" passes because home-assistant/core skips ~14 unrelated integration jobs per PR.
+# "skipped" passes because repositories commonly skip unrelated conditional jobs per PR.
 PASSING_CONCLUSIONS = {"success", "skipped"}
+
+
+def _parse_iso_utc(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime."""
+    text = value.strip()
+    # Normalize trailing "Z"/"z" to explicit "+00:00" for compatibility across Python versions.
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        # Treat timezone-naive timestamps as UTC.
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _status_sort_key(st: dict) -> tuple[datetime, int]:
+    """Order commit statuses oldest -> newest using timestamp then numeric id."""
+    raw_ts = st.get("updated_at") or st.get("created_at")
+    if raw_ts:
+        try:
+            ts = _parse_iso_utc(raw_ts)
+        except (TypeError, ValueError):
+            ts = datetime.min.replace(tzinfo=timezone.utc)
+    else:
+        ts = datetime.min.replace(tzinfo=timezone.utc)
+    return (ts, st.get("id") or 0)
+
+
+def _pr_file_sort_key(path: Path) -> tuple[int, int, str]:
+    """Sort pr_123.json files numerically by PR number (non-numeric names last)."""
+    suffix = path.stem.removeprefix("pr_")
+    if suffix.isdigit():
+        return (0, int(suffix), path.name)
+    return (1, 0, path.name)
+
+
+def resolve_raw_prs_dir(
+    raw_dir: str | Path | None = None,
+    repo: str | None = None,
+    raw_root: str | Path = DEFAULT_RAW_ROOT,
+) -> Path:
+    """Resolve the raw `prs/` directory without hardcoding a specific repository."""
+    if raw_dir is not None and repo is not None:
+        raise ValueError("Specify either raw_dir or repo, not both.")
+    if raw_dir is not None:
+        return Path(raw_dir)
+    if repo is not None:
+        return raw_prs_dir(repo, raw_root)
+
+    # Auto-detect only when raw_root unambiguously contains a single repo's prs/ folder.
+    root = Path(raw_root)
+    candidates = (
+        sorted(d / "prs" for d in root.iterdir() if d.is_dir() and (d / "prs").is_dir())
+        if root.exists()
+        else []
+    )
+    if len(candidates) == 1:
+        log.info("Auto-detected raw PR directory: %s", candidates[0])
+        return candidates[0]
+    if not candidates:
+        raise FileNotFoundError(
+            f"No raw PR directories found under {root}. Pass --repo owner/name or --raw-dir."
+        )
+    found = ", ".join(str(path) for path in candidates)
+    raise ValueError(
+        f"Multiple raw PR directories found under {root} ({found}). "
+        "Pass --repo owner/name or --raw-dir to choose one."
+    )
 
 
 def is_bot(user: dict | None) -> bool:
@@ -37,30 +113,39 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
     # Safely extract reference fields from the PR dict.
     # "(pr.get('user') or {})" guards against deleted accounts where the value is None.
     author = (pr.get("user") or {}).get("login")
+    author_lc = author.lower() if author else None
     merged_by = (pr.get("merged_by") or {}).get("login")
+    merged_by_lc = merged_by.lower() if merged_by else None
     head_sha = pr["head"]["sha"]   # 40-char ID of the final commit merged into the branch
-    merged_at = pr["merged_at"]    # ISO-8601 UTC cutoff time when the PR was merged
+    merged_at = pr.get("merged_at")
+    if not merged_at:
+        raise ValueError(f"PR #{pr.get('number')} is missing merged_at.")
+    merged_dt = _parse_iso_utc(merged_at)
 
     # STEP 1: Keep only reviews submitted at or before merge, then sort oldest -> newest.
-    # - `rev.get("submitted_at")` drops unsubmitted PENDING drafts (where submitted_at is None).
-    # - `<= merged_at` drops post-merge reviews so they cannot flip a pre-merge verdict.
-    pre_merge_reviews = [
-        rev for rev in reviews
-        if rev.get("submitted_at") and rev["submitted_at"] <= merged_at
-    ]
-    # Sort ascending by UTC timestamp string so newer reviews naturally overwrite older ones below.
-    pre_merge_reviews.sort(key=lambda rev: rev["submitted_at"])
+    # Compare parsed UTC datetimes (not raw ISO strings) so fractional seconds and non-UTC
+    # offsets evaluate accurately, breaking same-timestamp ties with numeric review `id`.
+    pre_merge_pairs: list[tuple[datetime, int, dict]] = []
+    for rev in reviews:
+        submitted_at = rev.get("submitted_at")
+        # Skip unsubmitted PENDING drafts (where submitted_at is None).
+        if not submitted_at:
+            continue
+        submitted_dt = _parse_iso_utc(submitted_at)
+        if submitted_dt <= merged_dt:
+            pre_merge_pairs.append((submitted_dt, rev.get("id") or 0, rev))
+    pre_merge_pairs.sort(key=lambda item: (item[0], item[1]))
 
     # STEP 2: Track each eligible human reviewer's (and separately each bot reviewer's)
-    # latest decisive review. Dictionary shape: { "reviewer_username": latest_decisive_review_dict }
+    # latest decisive review. Keys are lowercased logins so case changes cannot double-count.
     valid_reviews = {}
     valid_bot_reviews = {}
-    for rev in pre_merge_reviews:
+    for _, _, rev in pre_merge_pairs:
         user = rev.get("user") or {}
         reviewer = user.get("login")
 
-        # Skip missing accounts and the PR author reviewing themselves.
-        if not reviewer or reviewer == author:
+        # Skip missing accounts and the PR author reviewing themselves (case-insensitive).
+        if not reviewer or (author_lc is not None and reviewer.lower() == author_lc):
             continue
 
         # Only decisive verdicts update a reviewer's slot.
@@ -69,10 +154,11 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
         if rev.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             # Separate bot verdicts from human verdicts so Strict mode stays untouched while
             # the dashboard's relaxed policy toggle can still read bot approvals on demand.
+            reviewer_key = reviewer.lower()
             if is_bot(user):
-                valid_bot_reviews[reviewer] = rev
+                valid_bot_reviews[reviewer_key] = rev
             else:
-                valid_reviews[reviewer] = rev
+                valid_reviews[reviewer_key] = rev
 
     # STEP 3: Tally final states across distinct human reviewers.
     approver_count = 0
@@ -113,7 +199,10 @@ def evaluate_reviews(pr: dict, reviews: list[dict]) -> dict:
     # Diagnostic flag: True when a known author merged their own PR with zero valid approvals.
     # Guard against `None == None` if both author and merged_by accounts are missing/deleted.
     self_merged_without_review = (
-        (merged_by is not None) and (merged_by == author) and (approver_count == 0)
+        (merged_by_lc is not None)
+        and (author_lc is not None)
+        and (merged_by_lc == author_lc)
+        and (approver_count == 0)
     )
 
     return {
@@ -148,8 +237,8 @@ def evaluate_checks(pr: dict, check_runs: list[dict], combined_status: dict) -> 
         if name in latest_runs:
             # Same job name seen more than once -> a check was re-run.
             had_check_reruns = True
-            # Compare numeric `id` (not list order) because GitHub API order isn't guaranteed.
-            if run.get("id", 0) > latest_runs[name].get("id", 0):
+            # Use `or 0` so an explicit `"id": None` cannot raise TypeError during comparison.
+            if (run.get("id") or 0) > (latest_runs[name].get("id") or 0):
                 latest_runs[name] = run
         else:
             # First time seeing this check name; record it.
@@ -170,9 +259,23 @@ def evaluate_checks(pr: dict, check_runs: list[dict], combined_status: dict) -> 
         else:
             failed_checks.append(name)
 
-    # STEP 3: Evaluate legacy/external commit statuses (e.g., CodeRabbit, ha-bot).
-    # Defaults to [] if "statuses" is missing from combined_status.
-    for st in combined_status.get("statuses", []):
+    # STEP 3: Deduplicate named external commit statuses by `context` (keeping the newest by
+    # timestamp then `id`), while keeping unnamed entries separate so missing-context entries
+    # still report individually using the "unknown-status" fallback.
+    latest_statuses = {}
+    unnamed_statuses = []
+    for st in (combined_status or {}).get("statuses") or []:
+        context = st.get("context")
+        if not context:
+            unnamed_statuses.append(st)
+            continue
+        if (
+            context not in latest_statuses
+            or _status_sort_key(st) >= _status_sort_key(latest_statuses[context])
+        ):
+            latest_statuses[context] = st
+
+    for st in [*latest_statuses.values(), *unnamed_statuses]:
         total_checks += 1
         # Only state == "success" passes; pending, failure, or error all count as failing.
         if st.get("state") == "success":
@@ -205,10 +308,13 @@ def transform_pr(bundle: dict) -> dict:
     pr = bundle["pr"]
     user = pr.get("user") or {}
 
-    # Convert UTC ISO strings ending in "Z" into timezone-aware datetime objects.
-    # Replacing "Z" with "+00:00" ensures compatibility with Python's fromisoformat().
-    created = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
-    merged = datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00"))
+    created_at = pr.get("created_at")
+    merged_at = pr.get("merged_at")
+    if not created_at or not merged_at:
+        raise ValueError(f"PR #{pr.get('number')} is missing created_at or merged_at.")
+
+    created = _parse_iso_utc(created_at)
+    merged = _parse_iso_utc(merged_at)
 
     # Elapsed time between opening and merging, converted from seconds to hours (2 decimals).
     time_to_merge_hours = round((merged - created).total_seconds() / 3600, 2)
@@ -220,16 +326,19 @@ def transform_pr(bundle: dict) -> dict:
         "author": user.get("login"),
         "author_is_bot": is_bot(user),
         "merged_by": (pr.get("merged_by") or {}).get("login"),
-        "created_at": pr["created_at"],
-        "merged_at": pr["merged_at"],
+        "created_at": created_at,
+        "merged_at": merged_at,
         "time_to_merge_hours": time_to_merge_hours,
         "head_sha": pr["head"]["sha"],
         "html_url": pr["html_url"],
     }
 
     # Merge the review verdict fields and check verdict fields into this single flat record.
-    record.update(evaluate_reviews(pr, bundle.get("reviews", [])))
-    record.update(evaluate_checks(pr, bundle.get("check_runs", []), bundle.get("combined_status", {})))
+    # Use `or` guards in case a raw JSON file contains explicit nulls for these keys.
+    record.update(evaluate_reviews(pr, bundle.get("reviews") or []))
+    record.update(
+        evaluate_checks(pr, bundle.get("check_runs") or [], bundle.get("combined_status") or {})
+    )
 
     # Overall compliance requires BOTH controls (code review AND automated checks) to pass.
     record["compliant"] = record["review_passed"] and record["checks_passed"]
@@ -241,94 +350,128 @@ def _merged_utc_date(bundle: dict) -> date | None:
     merged_at = (bundle.get("pr") or {}).get("merged_at")
     if not merged_at:
         return None
-    # Parse ISO-8601 timestamp (normalizing trailing "Z" to explicit "+00:00" UTC offset).
-    dt = datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        # Treat timezone-naive strings as already being in UTC date terms.
-        return dt.date()
-    # Convert non-UTC offsets (e.g. "+02:00") to UTC before extracting the calendar date.
-    return dt.astimezone(timezone.utc).date()
+    return _parse_iso_utc(merged_at).date()
 
 
 def run_transform(
-    raw_dir: str = "data/raw/home-assistant__core/prs",
-    out_path: str = "data/processed/pr_compliance.json",
+    raw_dir: str | Path | None = None,
+    out_path: str | Path = DEFAULT_COMPLIANCE_JSON,
     start: date | None = None,
     end: date | None = None,
+    repo: str | None = None,
+    raw_root: str | Path = DEFAULT_RAW_ROOT,
 ) -> list[dict]:
     """Read raw PR files, optionally filter by inclusive UTC merge date, and save records."""
     # Guard against inverted date ranges before scanning raw files.
     if start and end and start > end:
         raise ValueError(f"Start date ({start}) cannot be after end date ({end}).")
 
-    # Find every saved pr_*.json file in raw_dir and sort them in predictable order.
-    pr_files = sorted(Path(raw_dir).glob("pr_*.json"))
+    resolved_raw_dir = resolve_raw_prs_dir(raw_dir=raw_dir, repo=repo, raw_root=raw_root)
+    if not resolved_raw_dir.exists():
+        # A 0-PR extract run writes manifest.json without creating prs/, so warn and write [].
+        log.warning("Raw PR directory does not exist yet: %s", resolved_raw_dir)
+        pr_files = []
+    else:
+        pr_files = sorted(resolved_raw_dir.glob("pr_*.json"), key=_pr_file_sort_key)
 
-    # Only filter by UTC merge date when at least one bound (start or end) is supplied.
-    filtering = start is not None or end is not None
-    records = []
-    skipped_out_of_window = 0
+    records: list[dict] = []
+    skipped_outside_window = 0
+    skipped_missing_merged_at = 0
 
     for path in pr_files:
         bundle = read_json(path)
-        if filtering:
+        if start is not None or end is not None:
             merged_date = _merged_utc_date(bundle)
-            # Exclude PRs with missing timestamps or merge dates outside [start, end] inclusive.
-            if (
-                merged_date is None
-                or (start is not None and merged_date < start)
-                or (end is not None and merged_date > end)
+            if merged_date is None:
+                skipped_missing_merged_at += 1
+                continue
+            if (start is not None and merged_date < start) or (
+                end is not None and merged_date > end
             ):
-                skipped_out_of_window += 1
+                skipped_outside_window += 1
                 continue
         records.append(transform_pr(bundle))
 
-    # Atomically write the list of transformed records to the processed JSON output file.
-    write_json(out_path, records)
+    write_json(Path(out_path), records)
 
-    # Log a summary line showing how many PRs were processed (and skipped if filtered).
-    if filtering:
-        log.info(
-            "Transformed %d PRs (%d skipped outside %s..%s) -> %s",
-            len(records),
-            skipped_out_of_window,
-            start or "any",
-            end or "any",
-            out_path,
-        )
-    else:
-        log.info("Transformed %d PRs -> %s", len(records), out_path)
+    compliant = sum(1 for r in records if r["compliant"])
+    review_pass = sum(1 for r in records if r["review_passed"])
+    checks_pass = sum(1 for r in records if r["checks_passed"])
+    log.info(
+        "Transformed %d PR(s) -> %s (compliant=%d, review_passed=%d, checks_passed=%d, "
+        "skipped_outside_window=%d, skipped_missing_merged_at=%d).",
+        len(records),
+        out_path,
+        compliant,
+        review_pass,
+        checks_pass,
+        skipped_outside_window,
+        skipped_missing_merged_at,
+    )
     return records
 
 
-def main():
-    """CLI entry point for `python -m src.transform`."""
-    # Configure optional command-line flags with defaults matching the project layout.
-    parser = argparse.ArgumentParser(description="Transform raw PR JSON into compliance records.")
-    parser.add_argument("--raw-dir", default="data/raw/home-assistant__core/prs")
-    parser.add_argument("--out", default="data/processed/pr_compliance.json")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for standalone `python -m src.transform` runs."""
+    parser = argparse.ArgumentParser(
+        description="Transform raw PR JSON bundles into processed compliance records."
+    )
+    parser.add_argument(
+        "--raw-dir",
+        default=None,
+        help="Direct path to a folder containing pr_*.json files.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        help="GitHub repository in owner/repo format (auto-detected if only one exists under --raw-root).",
+    )
+    parser.add_argument(
+        "--raw-root",
+        default=DEFAULT_RAW_ROOT.as_posix(),
+        help=f"Root folder containing <owner>__<repo>/prs (default: {DEFAULT_RAW_ROOT.as_posix()}).",
+    )
+    parser.add_argument(
+        "--out",
+        default=DEFAULT_COMPLIANCE_JSON.as_posix(),
+        help=f"Output path for processed JSON (default: {DEFAULT_COMPLIANCE_JSON.as_posix()}).",
+    )
     parser.add_argument(
         "--start",
         type=date.fromisoformat,
-        help="Optional first UTC merge date in YYYY-MM-DD format.",
+        default=None,
+        help="Optional inclusive UTC start merge date (YYYY-MM-DD).",
     )
     parser.add_argument(
         "--end",
         type=date.fromisoformat,
-        help="Optional last UTC merge date in YYYY-MM-DD format.",
+        default=None,
+        help="Optional inclusive UTC end merge date (YYYY-MM-DD).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    # Report CLI-friendly usage error if --start falls after --end.
-    if args.start and args.end and args.start > args.end:
-        parser.error("--start cannot be after --end.")
+    if args.raw_dir is not None and args.repo is not None:
+        parser.error("Pass either --raw-dir or --repo, not both.")
+    if args.repo is not None and not is_valid_repo(args.repo):
+        parser.error(f"Invalid --repo {args.repo!r}. Expected 'owner/repo'.")
+    if args.start is not None and args.end is not None and args.start > args.end:
+        parser.error(f"Start date ({args.start}) cannot be after end date ({args.end}).")
+    return args
 
-    # Turn on formatted logging and run the offline transformation.
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entry point for `python -m src.transform`."""
+    args = parse_args(argv)
     setup_logging()
-    run_transform(args.raw_dir, args.out, start=args.start, end=args.end)
+    run_transform(
+        raw_dir=args.raw_dir,
+        out_path=args.out,
+        start=args.start,
+        end=args.end,
+        repo=args.repo,
+        raw_root=args.raw_root,
+    )
 
 
-# Run main() only when executed directly (`python -m src.transform`),
-# NOT when imported by pytest or another module (like main.py).
 if __name__ == "__main__":
     main()

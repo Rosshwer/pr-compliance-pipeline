@@ -11,16 +11,19 @@ from src.report import (
     _pct,
     build_compliance_chart,
     build_summary_markdown,
+    infer_repo_from_df,
+    main as report_main,
     run_report,
     save_tabular_exports,
 )
-from src.utils import write_json
+from src.utils import UNKNOWN_REPO_LABEL, write_json
 
 
-def _make_record(**overrides) -> dict:
+def _make_record(repo: str = "o/r", **overrides) -> dict:
     """Build a valid compliant PR compliance record with optional overrides."""
+    pr_number = overrides.get("pr_number", 100)
     base = {
-        "pr_number": 100,
+        "pr_number": pr_number,
         "title": "Sample PR title",
         "author": "alice",
         "author_is_bot": False,
@@ -29,7 +32,7 @@ def _make_record(**overrides) -> dict:
         "merged_at": "2026-12-12T06:00:00Z",
         "time_to_merge_hours": 6.0,
         "head_sha": "abc123",
-        "html_url": "https://github.com/home-assistant/core/pull/100",
+        "html_url": f"https://github.com/{repo}/pull/{pr_number}",
         "review_passed": True,
         "approver_count": 1,
         "has_unresolved_changes_requested": False,
@@ -56,7 +59,7 @@ def test_pct_normal_and_zero():
 
 
 def test_failure_reason_variants():
-    """Verify plain-English failure reason strings for review, check, combined, and CSV inputs."""
+    """Verify plain-English failure reason strings for review, check, combined, CSV, and NaN inputs."""
     # Review: older commit + self-merged
     row_rev = pd.Series(_make_record(
         review_passed=False,
@@ -114,6 +117,40 @@ def test_failure_reason_variants():
         compliant=False,
     ))
     assert _failure_reason(row_csv) == "Checks: 2 failed (lint, pytest)"
+
+    # NaN boolean flags must be treated as False rather than truthy
+    row_nan = pd.Series(_make_record(
+        review_passed=False,
+        approver_count=0,
+        has_unresolved_changes_requested=float("nan"),
+        approved_on_older_commit=float("nan"),
+        self_merged_without_review=float("nan"),
+        checks_passed=False,
+        no_checks_configured=float("nan"),
+        failed_checks=["pytest"],
+        failed_check_count=1,
+        compliant=False,
+    ))
+    assert _failure_reason(row_nan) == (
+        "Review: no qualifying human approval; Checks: 1 failed (pytest)"
+    )
+
+
+def test_infer_repo_from_df_and_unknown_fallback():
+    """infer_repo_from_df() extracts owner/repo from PR URLs and falls back cleanly."""
+    assert infer_repo_from_df(pd.DataFrame()) is None
+    assert infer_repo_from_df(pd.DataFrame([{"pr_number": 1}])) is None
+
+    df_mixed = pd.DataFrame([
+        _make_record(pr_number=1, html_url=None),
+        _make_record(pr_number=2, html_url="https://example.com/not-github/1"),
+        _make_record(pr_number=3, repo="acme/widget"),
+    ])
+    assert infer_repo_from_df(df_mixed) == "acme/widget"
+
+    df_unknown = pd.DataFrame([_make_record(pr_number=1, html_url=None)])
+    md = build_summary_markdown(df_unknown)
+    assert f"**Repository:** `{UNKNOWN_REPO_LABEL}`" in md
 
 
 def test_save_tabular_exports_round_trip(tmp_path):
@@ -174,14 +211,21 @@ def test_build_compliance_chart_creates_png(tmp_path):
     assert chart_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
+def test_build_compliance_chart_rejects_all_missing_timestamps(tmp_path):
+    """Chart builder raises ValueError when every merged_at timestamp is missing."""
+    df = pd.DataFrame([_make_record(pr_number=1, merged_at=None)])
+    with pytest.raises(ValueError, match="No valid merged_at timestamps"):
+        build_compliance_chart(df, tmp_path / "compliance_chart.png")
+
+
 def test_build_summary_markdown_counts_and_escaping():
-    """Verify summary rates, chart link, PR link, and pipe-character escaping in titles."""
+    """Verify summary rates, inferred repo, chart/PR links, pipe escaping, and newline collapsing."""
     df = pd.DataFrame([
         _make_record(pr_number=101),
         _make_record(
             pr_number=102,
-            title="Fix A | B",
-            html_url="https://github.com/home-assistant/core/pull/102",
+            title="Fix A | B\nline 2",
+            html_url="https://github.com/o/r/pull/102",
             review_passed=False,
             approved_on_older_commit=True,
             approver_count=0,
@@ -191,10 +235,11 @@ def test_build_summary_markdown_counts_and_escaping():
 
     md = build_summary_markdown(df, chart_filename="my_chart.png")
 
+    assert "**Repository:** `o/r`" in md
     assert "1 / 2 | **50.0%**" in md
     assert "![PR Compliance Overview](my_chart.png)" in md
-    assert "[#102](https://github.com/home-assistant/core/pull/102)" in md
-    assert "Fix A \\| B" in md
+    assert "[#102](https://github.com/o/r/pull/102)" in md
+    assert "Fix A \\| B line 2" in md
     assert "Review: approved on older commit only" in md
 
 
@@ -203,6 +248,103 @@ def test_build_summary_markdown_all_compliant():
     df = pd.DataFrame([_make_record(pr_number=1)])
     md = build_summary_markdown(df)
     assert "All merged PRs in this window passed both code review and automated checks." in md
+
+
+def test_build_summary_markdown_handles_nulls_deleted_authors_and_grammar():
+    """Handle missing timestamps/hours/URLs, deleted authors, NaN flags, and singular grammar."""
+    df_nulls = pd.DataFrame([
+        _make_record(
+            pr_number=10,
+            author=None,
+            merged_at=None,
+            time_to_merge_hours=float("nan"),
+            html_url=None,
+            title="Null | row\nsecond line",
+            review_passed=False,
+            approver_count=0,
+            has_unresolved_changes_requested=float("nan"),
+            approved_on_older_commit=float("nan"),
+            self_merged_without_review=float("nan"),
+            author_is_bot=float("nan"),
+            had_check_reruns=float("nan"),
+            no_checks_configured=float("nan"),
+            compliant=False,
+        ),
+        _make_record(
+            pr_number=11,
+            author="   ",
+            merged_at=None,
+            time_to_merge_hours=float("nan"),
+            html_url=None,
+            compliant=True,
+        ),
+    ])
+
+    md_nulls = build_summary_markdown(df_nulls)
+    assert "**Window Covered:** n/a to n/a (2 merged PRs)" in md_nulls
+    assert "unavailable (no valid merged_at timestamps)" in md_nulls
+    assert "**0.0 hours** (average: **0.0 hours**)" in md_nulls
+    assert "**0** PRs were merged while a reviewer still had an open change request." in md_nulls
+    assert "**0** PRs had zero checks configured." in md_nulls
+    assert "| `(deleted)` | 1 | 2 | 50.0% | 1 review, 0 checks |" in md_nulls
+    assert "| #10 | `(deleted)` | n/a | Review: no qualifying human approval | Null \\| row second line |" in md_nulls
+    assert "**Missing `merged_at` timestamps:** 2" in md_nulls
+
+    # Singular grammar when exactly 1 unresolved CR and 1 zero-checks PR exist.
+    df_singular = pd.DataFrame([
+        _make_record(
+            pr_number=20,
+            review_passed=False,
+            approver_count=0,
+            has_unresolved_changes_requested=True,
+            checks_passed=False,
+            total_checks=0,
+            passed_checks=0,
+            no_checks_configured=True,
+            compliant=False,
+        ),
+    ])
+    md_singular = build_summary_markdown(df_singular)
+    assert "**1** PR was merged while a reviewer still had an open change request." in md_singular
+    assert "**1** PR had zero checks configured." in md_singular
+
+
+def test_build_summary_markdown_shows_targeted_count_and_neutral_methodology():
+    """Display prs_targeted only when it differs from prs_found, without hardcoded HTTP 403 text."""
+    df = pd.DataFrame([_make_record(pr_number=1)])
+
+    md_limited = build_summary_markdown(df, manifest={
+        "repo": "org/demo",
+        "start": "2026-12-12",
+        "end": "2026-12-12",
+        "prs_found": 20,
+        "prs_targeted": 5,
+        "prs_fetched_this_run": 5,
+        "prs_skipped_already_saved": 0,
+        "failures": [],
+        "api_calls_this_run": 20,
+        "rate_limit_waits": 0,
+        "finished_at": "2026-12-12T12:00:00+00:00",
+    })
+    assert "20 found (5 targeted)" in md_limited
+    assert "HTTP 403" not in md_limited
+    assert "typically require admin access" in md_limited
+
+    md_full = build_summary_markdown(df, manifest={
+        "repo": "org/demo",
+        "start": "2026-12-12",
+        "end": "2026-12-12",
+        "prs_found": 5,
+        "prs_targeted": 5,
+        "prs_fetched_this_run": 5,
+        "prs_skipped_already_saved": 0,
+        "failures": [],
+        "api_calls_this_run": 20,
+        "rate_limit_waits": 0,
+        "finished_at": "2026-12-12T12:00:00+00:00",
+    })
+    assert "5 found —" in md_full
+    assert "targeted" not in md_full
 
 
 def test_run_report_end_to_end(tmp_path):
@@ -233,6 +375,7 @@ def test_run_report_end_to_end(tmp_path):
     assert (report_dir / "compliance_chart.png").exists()
     assert (report_dir / "summary.md").exists()
     summary = (report_dir / "summary.md").read_text(encoding="utf-8")
+    assert "**Repository:** `o/r`" in summary
     assert "Checks: 3 failed (build, lint, pytest)" in summary
 
 
@@ -380,3 +523,41 @@ def test_run_report_with_manifest_and_missing_manifest(tmp_path):
     )
     summary_missing = (tmp_path / "rep2" / "summary.md").read_text(encoding="utf-8")
     assert "**Extract manifest:** Not provided or not found" in summary_missing
+
+
+def test_report_main_auto_detects_manifest_from_raw_root(tmp_path, monkeypatch):
+    """CLI main() locates manifest.json from PR URLs under --raw-root when --manifest is omitted."""
+    in_path = tmp_path / "processed" / "pr_compliance.json"
+    data_dir = tmp_path / "processed"
+    report_dir = tmp_path / "reports"
+    raw_root = tmp_path / "raw"
+
+    write_json(in_path, [_make_record(pr_number=1, repo="org/demo")])
+    write_json(raw_root / "org__demo" / "manifest.json", {
+        "repo": "org/demo",
+        "start": "2026-12-12",
+        "end": "2026-12-12",
+        "prs_found": 1,
+        "prs_fetched_this_run": 1,
+        "prs_skipped_already_saved": 0,
+        "failures": [],
+        "api_calls_this_run": 12,
+        "rate_limit_waits": 0,
+        "finished_at": "2026-12-12T12:00:00+00:00",
+    })
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "src.report",
+            "--in", str(in_path),
+            "--data-dir", str(data_dir),
+            "--report-dir", str(report_dir),
+            "--raw-root", str(raw_root),
+        ],
+    )
+    report_main()
+
+    summary = (report_dir / "summary.md").read_text(encoding="utf-8")
+    assert "**Repository:** `org/demo`" in summary
+    assert "**API calls (latest run):** 12" in summary

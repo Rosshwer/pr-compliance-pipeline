@@ -12,6 +12,7 @@ from src.app import (
     POLICY_BOT_REVIEWS,
     POLICY_SELF_MERGE,
     POLICY_STRICT,
+    _parse_raw_root,
     apply_strictness_policy,
     build_control_breakdown_table,
     build_day_presets,
@@ -25,16 +26,18 @@ from src.app import (
     load_compliance_data,
     load_manifest,
     prepare_dataframe,
+    resolve_manifest_path,
     resolve_preset_range,
     summarize_policy_impact,
 )
-from src.utils import write_json
+from src.utils import DEFAULT_RAW_ROOT, UNKNOWN_REPO_LABEL, write_json
 
 
-def _make_record(**overrides) -> dict:
+def _make_record(repo: str = "o/r", **overrides) -> dict:
     """Build a valid compliant PR compliance record with optional overrides."""
+    pr_number = overrides.get("pr_number", 100)
     base = {
-        "pr_number": 100,
+        "pr_number": pr_number,
         "title": "Sample PR title",
         "author": "alice",
         "author_is_bot": False,
@@ -43,7 +46,7 @@ def _make_record(**overrides) -> dict:
         "merged_at": "2026-12-12T06:00:00Z",
         "time_to_merge_hours": 6.0,
         "head_sha": "abc123",
-        "html_url": "https://github.com/home-assistant/core/pull/100",
+        "html_url": f"https://github.com/{repo}/pull/{pr_number}",
         "review_passed": True,
         "approver_count": 1,
         "has_unresolved_changes_requested": False,
@@ -88,7 +91,9 @@ def test_load_compliance_data_missing_raises(tmp_path):
 
 
 def test_load_manifest_present_and_missing(tmp_path):
-    """Manifest loader returns None when absent and parsed dict when present."""
+    """Manifest loader returns None for None or absent paths and parsed dict when present."""
+    assert load_manifest(None) is None
+
     mp = tmp_path / "manifest.json"
     assert load_manifest(mp) is None
 
@@ -96,32 +101,50 @@ def test_load_manifest_present_and_missing(tmp_path):
     assert load_manifest(mp) == {"repo": "org/demo", "prs_found": 5}
 
 
+def test_resolve_manifest_path_and_parse_raw_root(tmp_path):
+    """Infer manifest path from PR URLs and parse optional --raw-root cleanly."""
+    df_known = pd.DataFrame([
+        _make_record(pr_number=1, html_url=None),
+        _make_record(pr_number=2, repo="acme/widget"),
+    ])
+    manifest_path, repo_name = resolve_manifest_path(df_known, raw_root=tmp_path)
+    assert manifest_path == tmp_path / "acme__widget" / "manifest.json"
+    assert repo_name == "acme/widget"
+
+    df_unknown = pd.DataFrame([_make_record(pr_number=1, html_url="https://example.com/1")])
+    assert resolve_manifest_path(df_unknown, raw_root=tmp_path) == (None, UNKNOWN_REPO_LABEL)
+
+    assert _parse_raw_root([]) == DEFAULT_RAW_ROOT
+    custom_root = tmp_path / "custom_raw"
+    assert _parse_raw_root(["--raw-root", str(custom_root), "--other-flag", "123"]) == custom_root
+
+
 def test_filter_prs_date_status_bots_authors_and_search():
     """Verify date, status, bot-author, author multiselect, and literal text search filters."""
     df = prepare_dataframe(pd.DataFrame([
         _make_record(
             pr_number=1,
-            author="Bre77",
+            author="alice",
             merged_at="2026-12-12T13:00:00Z",
             review_passed=False,
             approved_on_older_commit=True,
             compliant=False,
-            title="Fix Teslemetry token",
+            title="Fix auth token",
         ),
         _make_record(
             pr_number=2,
-            author="renovate[bot]",
+            author="dependabot[bot]",
             author_is_bot=True,
             merged_at="2026-12-13T07:00:00Z",
             checks_passed=False,
             failed_checks=["lint"],
             failed_check_count=1,
             compliant=False,
-            title="Update types-pexpect",
+            title="Update dependency",
         ),
         _make_record(
             pr_number=3,
-            author="darkrain-nl",
+            author="bob",
             merged_at="2026-12-13T09:00:00Z",
             compliant=True,
             title="Clean change",
@@ -134,9 +157,10 @@ def test_filter_prs_date_status_bots_authors_and_search():
     assert list(filter_prs(df, status="Failed Review")["pr_number"]) == [1]
     assert list(filter_prs(df, status="Failed Checks")["pr_number"]) == [2]
     assert list(filter_prs(df, include_bots=False)["pr_number"]) == [1, 3]
-    assert list(filter_prs(df, authors=["darkrain-nl"])["pr_number"]) == [3]
+    assert list(filter_prs(df, authors=["bob"])["pr_number"]) == [3]
     assert list(filter_prs(df, search_query="older commit")["pr_number"]) == [1]
     assert list(filter_prs(df, search_query="lint")["pr_number"]) == [2]
+    assert list(filter_prs(df, search_query="[bot]")["pr_number"]) == [2]
     assert list(filter_prs(df, search_query="2")["pr_number"]) == [2]
     assert filter_prs(df, search_query="no-match").empty
 
@@ -195,6 +219,38 @@ def test_build_time_bucket_table_utc_order_and_modes():
     _, daily_labels, daily_info = build_time_bucket_table(df_daily)
     assert daily_labels == ["Dec 01", "Dec 10"]
     assert "daily UTC buckets" in daily_info["summary_note"]
+
+
+def test_build_time_bucket_table_empty_all_nat_and_year_boundary():
+    """Handle empty/all-NaT inputs cleanly and include years across New Year boundaries."""
+    empty_df, empty_labels, empty_info = build_time_bucket_table(pd.DataFrame())
+    assert empty_df.empty
+    assert empty_labels == []
+    assert empty_info["summary_note"] == "no data"
+
+    nat_df, nat_labels, nat_info = build_time_bucket_table(
+        pd.DataFrame([_make_record(pr_number=1, merged_at=None)])
+    )
+    assert nat_df.empty
+    assert nat_labels == []
+    assert nat_info["summary_note"] == "no valid timestamps"
+
+    # Mixed valid + None row spanning Dec 31 -> Jan 1 (6h buckets with %Y suffix).
+    df_new_year_6h = pd.DataFrame([
+        _make_record(pr_number=1, merged_at=None),
+        _make_record(pr_number=2, merged_at="2026-12-31T10:00:00Z"),
+        _make_record(pr_number=3, merged_at="2027-01-01T10:00:00Z"),
+    ])
+    _, ny_6h_labels, _ = build_time_bucket_table(df_new_year_6h)
+    assert ny_6h_labels == ["Dec 31 06:00 2026", "Jan 01 06:00 2027"]
+
+    # Daily span crossing year boundary appends %Y.
+    df_new_year_daily = pd.DataFrame([
+        _make_record(pr_number=1, merged_at="2026-12-28T10:00:00Z"),
+        _make_record(pr_number=2, merged_at="2027-01-02T10:00:00Z"),
+    ])
+    _, ny_daily_labels, _ = build_time_bucket_table(df_new_year_daily)
+    assert ny_daily_labels == ["Dec 28 2026", "Jan 02 2027"]
 
 
 def test_build_control_breakdown_and_top_authors():
@@ -358,7 +414,7 @@ def test_apply_strictness_policy_and_has_bot_review_data_without_bot_columns():
 
 
 def test_summarize_policy_impact_and_filter_integration():
-    """Impact counters never double-count PRs that are both self-merged and bot-approved."""
+    """Impact counters work on raw or transformed DataFrames without double-counting overrides."""
     df = pd.DataFrame([
         _make_record(pr_number=1),
         # Self-merged AND bot-approved -> counted once under self_merge_overrides (no double count)
@@ -383,14 +439,23 @@ def test_summarize_policy_impact_and_filter_integration():
         ),
     ])
 
-    bot_df = apply_strictness_policy(df, POLICY_BOT_REVIEWS)
-    impact = summarize_policy_impact(bot_df, POLICY_BOT_REVIEWS)
-    assert impact == {
+    expected_bot_impact = {
         "review_flipped": 2,
         "compliant_flipped": 1,
         "self_merge_overrides": 1,
         "bot_review_overrides": 1,
     }
+    # Accurate even before apply_strictness_policy() recomputes review_passed/compliant.
+    assert summarize_policy_impact(df, POLICY_BOT_REVIEWS) == expected_bot_impact
+    assert summarize_policy_impact(df, POLICY_SELF_MERGE) == {
+        "review_flipped": 1,
+        "compliant_flipped": 1,
+        "self_merge_overrides": 1,
+        "bot_review_overrides": 0,
+    }
+
+    bot_df = apply_strictness_policy(df, POLICY_BOT_REVIEWS)
+    assert summarize_policy_impact(bot_df, POLICY_BOT_REVIEWS) == expected_bot_impact
     assert list(filter_prs(bot_df, status="Non-compliant")["pr_number"]) == [3]
 
 
@@ -424,3 +489,78 @@ def test_policy_failure_reasons_updated_for_relaxed_modes():
         bot_df[bot_df["pr_number"] == 2].iloc[0]["failure_reason"]
         == "Review: no qualifying human or bot approval; Checks: 1 failed (pytest)"
     )
+
+
+def test_null_nan_nat_and_deleted_authors_handled_safely():
+    """Safely handle NaN flags/numbers, NaT dates, missing fields, and (deleted) authors."""
+    df_raw = pd.DataFrame([
+        _make_record(
+            pr_number=1,
+            author=None,
+            merged_at=None,
+            time_to_merge_hours=float("nan"),
+            html_url=None,
+            title=None,
+            review_passed=False,
+            approver_count=0,
+            has_unresolved_changes_requested=float("nan"),
+            approved_on_older_commit=float("nan"),
+            self_merged_without_review=float("nan"),
+            bot_approver_count=float("nan"),
+            bot_approved_on_older_commit=float("nan"),
+            author_is_bot=float("nan"),
+            had_check_reruns=float("nan"),
+            no_checks_configured=float("nan"),
+            compliant=False,
+        ),
+        _make_record(
+            pr_number=2,
+            author="   ",
+            merged_at="2026-12-12T10:00:00Z",
+            time_to_merge_hours=float("nan"),
+            review_passed=True,
+            approver_count=1,
+            has_unresolved_changes_requested=float("nan"),
+            checks_passed=float("nan"),
+            compliant=float("nan"),
+        ),
+    ])
+
+    prepared = prepare_dataframe(df_raw)
+    assert pd.isna(prepared.loc[0, "merged_dt"])
+    assert prepared.loc[0, "failure_reason"] == "Review: no qualifying human approval"
+    assert prepared.loc[1, "failure_reason"] == "Checks: 0 failed"
+
+    relaxed = apply_strictness_policy(prepared, POLICY_BOT_REVIEWS)
+    assert relaxed.loc[0, "failure_reason"] == "Review: no qualifying human or bot approval"
+    assert relaxed.loc[1, "failure_reason"] == "Checks: 0 failed"
+
+    kpis = compute_kpis(relaxed)
+    assert kpis["total_prs"] == 2
+    assert kpis["compliant_prs"] == 0
+    assert kpis["review_passed"] == 1
+    assert kpis["checks_passed"] == 1
+    assert kpis["median_hours"] == 0.0
+    assert kpis["mean_hours"] == 0.0
+    assert kpis["unresolved_cr"] == 0
+    assert kpis["bot_prs"] == 0
+
+    assert list(filter_prs(relaxed, date_range=(date(2026, 12, 12), date(2026, 12, 12)))["pr_number"]) == [2]
+    assert list(filter_prs(relaxed, authors=["(deleted)"])["pr_number"]) == [1, 2]
+    assert list(filter_prs(relaxed, search_query="(deleted)")["pr_number"]) == [1, 2]
+
+    top = build_top_authors_table(relaxed)
+    assert list(top["Author"]) == ["(deleted)"]
+    assert int(top.iloc[0]["Non-Compliant PRs"]) == 2
+    assert int(top.iloc[0]["Total Merged PRs"]) == 2
+    assert int(top.iloc[0]["Review Failures"]) == 1
+    assert int(top.iloc[0]["Check Failures"]) == 1
+
+    disp = build_pr_display_table(relaxed)
+    assert list(disp["pr_number"]) == [2, 1]
+    assert list(disp["Author"]) == ["(deleted)", "(deleted)"]
+    assert disp.iloc[1]["Merged At (UTC)"] == "n/a"
+    assert disp.iloc[1]["PR"] == ""
+    assert disp.iloc[1]["Title"] == ""
+    assert pd.isna(disp.iloc[0]["Time to Merge (hrs)"])
+    assert pd.isna(disp.iloc[1]["Time to Merge (hrs)"])

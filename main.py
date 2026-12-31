@@ -4,7 +4,7 @@ Run interactively (prompts for repo, 1-30 day window, and dashboard launch):
     python main.py
 
 Or pass explicit flags for scripted / non-interactive runs:
-    python main.py --repo home-assistant/core --days 7
+    python main.py --repo owner/name --days 7
 """
 
 # --- Built-in Python library imports ---
@@ -20,25 +20,39 @@ from typing import Callable                               # Type hint for inject
 from src.extract import DEFAULT_DAYS, MAX_WINDOW_DAYS, run_extract, validate_date_range
 from src.report import run_report
 from src.transform import run_transform
-from src.utils import read_json, setup_logging
+from src.utils import (
+    DEFAULT_CHART_FILENAME,
+    DEFAULT_COMPLIANCE_JSON,
+    DEFAULT_PROCESSED_DIR,
+    DEFAULT_RAW_ROOT,
+    DEFAULT_REPORT_DIR,
+    DEFAULT_SUMMARY_FILENAME,
+    is_valid_repo,
+    manifest_path_for_repo,
+    raw_prs_dir,
+    raw_repo_dir,
+    read_json,
+    setup_logging,
+)
 
 # Logger tagged with this module's name so log lines show they came from `main`.
 log = logging.getLogger(__name__)
 
 # Absolute path to the Streamlit dashboard script (works regardless of current working directory).
 APP_PATH = Path(__file__).resolve().parent / "src" / "app.py"
-DEFAULT_REPO = "home-assistant/core"
 
 
 def _is_valid_repo(repo: str) -> bool:
-    """Return True if repo matches `owner/repo` with no whitespace."""
-    parts = repo.split("/")
-    # Must contain exactly one "/", with non-empty owner and repo names and no spaces/tabs.
-    return len(parts) == 2 and all(part and not any(ch.isspace() for ch in part) for part in parts)
+    """Return True if repo matches `owner/repo` with no whitespace, backslashes, or dot segments."""
+    return is_valid_repo(repo)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate command-line flags for the full compliance pipeline."""
+    default_raw = DEFAULT_RAW_ROOT.as_posix()
+    default_processed = DEFAULT_PROCESSED_DIR.as_posix()
+    default_reports = DEFAULT_REPORT_DIR.as_posix()
+
     parser = argparse.ArgumentParser(
         description="Run the PR compliance pipeline: extract -> transform -> report."
     )
@@ -46,8 +60,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # --- Repository & date window flags ---
     parser.add_argument(
         "--repo",
-        default=DEFAULT_REPO,
-        help=f"GitHub repository in owner/repo format (default: {DEFAULT_REPO}).",
+        default=None,
+        help="GitHub repository in owner/repo format (required for non-interactive runs).",
     )
     parser.add_argument(
         "--days",
@@ -69,18 +83,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # --- Folder path flags ---
     parser.add_argument(
         "--raw-dir",
-        default="data/raw",
-        help="Root folder for raw extracted JSON and manifest (default: data/raw).",
+        default=default_raw,
+        help=f"Root folder for raw extracted JSON and manifest (default: {default_raw}).",
     )
     parser.add_argument(
         "--data-dir",
-        default="data/processed",
-        help="Folder for processed JSON, CSV, and Parquet outputs (default: data/processed).",
+        default=default_processed,
+        help=f"Folder for processed JSON, CSV, and Parquet outputs (default: {default_processed}).",
     )
     parser.add_argument(
         "--report-dir",
-        default="reports",
-        help="Folder for compliance_chart.png and summary.md (default: reports).",
+        default=default_reports,
+        help=(
+            f"Folder for {DEFAULT_CHART_FILENAME} and {DEFAULT_SUMMARY_FILENAME} "
+            f"(default: {default_reports})."
+        ),
     )
 
     # --- Extract behavior flags ---
@@ -110,12 +127,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-transform",
         action="store_true",
-        help="Skip transformation and reuse saved pr_compliance.json.",
+        help=f"Skip transformation and reuse saved {DEFAULT_COMPLIANCE_JSON.name}.",
     )
     parser.add_argument(
         "--skip-report",
         action="store_true",
-        help="Skip CSV/Parquet export, chart generation, and summary.md.",
+        help=f"Skip CSV/Parquet export, chart generation, and {DEFAULT_SUMMARY_FILENAME}.",
     )
 
     # --- Interactive / dashboard flags ---
@@ -133,8 +150,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
 
     # --- Up-front argument validation (exit code 2 on error) ---
-    if not _is_valid_repo(args.repo):
-        parser.error(f"--repo must be in owner/repo format (for example: {DEFAULT_REPO}).")
+    # Allow args.repo=None here so zero-flag interactive runs can prompt for it in main().
+    if args.repo is not None and not _is_valid_repo(args.repo):
+        parser.error("--repo must be in owner/repo format (no spaces, backslashes, or '.'/'..' segments).")
     if args.days < 1 or args.days > MAX_WINDOW_DAYS:
         parser.error(f"--days must be between 1 and {MAX_WINDOW_DAYS}.")
     if args.chunk_days < 1:
@@ -163,26 +181,42 @@ def resolve_date_range(args: argparse.Namespace, today: date | None = None) -> t
     return start, end
 
 
-def build_paths(repo: str, raw_dir: str, data_dir: str, report_dir: str) -> dict[str, Path]:
+def build_paths(
+    repo: str,
+    raw_dir: str | Path,
+    data_dir: str | Path,
+    report_dir: str | Path,
+) -> dict[str, Path]:
     """Derive consistent file and folder paths matching extract, transform, and report."""
-    # Replace "/" with "__" so "owner/repo" becomes a safe flat folder name on Windows and Unix.
-    repo_dir = Path(raw_dir) / repo.replace("/", "__")
     return {
-        "repo_dir": repo_dir,
-        "prs_dir": repo_dir / "prs",
-        "manifest_path": repo_dir / "manifest.json",
-        "processed_json": Path(data_dir) / "pr_compliance.json",
+        "repo_dir": raw_repo_dir(repo, raw_dir),
+        "prs_dir": raw_prs_dir(repo, raw_dir),
+        "manifest_path": manifest_path_for_repo(repo, raw_dir),
+        "processed_json": Path(data_dir) / DEFAULT_COMPLIANCE_JSON.name,
         "data_dir": Path(data_dir),
         "report_dir": Path(report_dir),
     }
 
 
-def read_manifest_window(manifest_path: Path) -> tuple[date, date] | None:
-    """Read inclusive (start, end) dates from manifest.json, or None if unavailable."""
+def read_manifest_window(
+    manifest_path: Path,
+    expected_repo: str | None = None,
+) -> tuple[date, date] | None:
+    """Read inclusive (start, end) dates from manifest.json, or None if unavailable or mismatched."""
     if not manifest_path.exists():
         return None
     try:
         manifest = read_json(manifest_path)
+        m_repo = manifest.get("repo")
+        # Ignore a manifest copied from a different repository instead of using its window.
+        if expected_repo and m_repo not in (None, expected_repo):
+            log.warning(
+                "Manifest in '%s' is for '%s' (expected '%s'); ignoring.",
+                manifest_path,
+                m_repo,
+                expected_repo,
+            )
+            return None
         start = date.fromisoformat(manifest["start"])
         end = date.fromisoformat(manifest["end"])
         # Ignore corrupted/inverted manifests instead of crashing an offline run.
@@ -217,14 +251,15 @@ def prompt_for_run_options(
     """Interactively collect repo, mode, and 1-30 day window; return None if cancelled."""
     print("\n=== PR Compliance Pipeline Setup ===")
     try:
-        # 1. Repository (accepts blank Enter to keep default args.repo)
+        # 1. Repository (prompts explicitly when no default is set; Enter keeps args.repo if provided)
+        repo_prompt = f"Repository [{args.repo}]: " if args.repo else "Repository (owner/repo): "
         while True:
-            repo_input = input_fn(f"Repository [{args.repo}]: ").strip()
+            repo_input = input_fn(repo_prompt).strip()
             candidate = repo_input or args.repo
-            if _is_valid_repo(candidate):
+            if candidate and _is_valid_repo(candidate):
                 args.repo = candidate
                 break
-            print(f"  Please use owner/repo format (for example: {DEFAULT_REPO}).")
+            print("  Please enter owner/repo format (no spaces, backslashes, or '.'/'..' segments).")
 
         # 2. Mode (live GitHub pull vs offline cached re-run)
         print("\nRun mode:")
@@ -256,7 +291,7 @@ def prompt_for_run_options(
                     return args
                 print("  Enter 1 or 2.")
 
-        # 3b. Online download window presets (1..30 days inclusive UTC)
+        # 3b. Online download window presets (1..MAX_WINDOW_DAYS inclusive UTC)
         print(f"\nDate window to download (max {MAX_WINDOW_DAYS} days, inclusive UTC):")
         print(f"  [1] Last {DEFAULT_DAYS} days (default)")
         print("  [2] Last 1 day (24h)")
@@ -264,7 +299,7 @@ def prompt_for_run_options(
         print(f"  [4] Last {MAX_WINDOW_DAYS} days")
         print(f"  [5] Custom number of days (1-{MAX_WINDOW_DAYS})")
         print(f"  [6] Custom start/end dates (YYYY-MM-DD, max {MAX_WINDOW_DAYS} days)")
-        preset_days = {"1": 7, "2": 1, "3": 14, "4": 30}
+        preset_days = {"1": DEFAULT_DAYS, "2": 1, "3": 14, "4": MAX_WINDOW_DAYS}
 
         while True:
             choice = input_fn("Choose window [1]: ").strip() or "1"
@@ -291,7 +326,7 @@ def prompt_for_run_options(
                 break
             print("  Enter a choice from 1 to 6.")
 
-        # Warn before running large (> 7 day) downloads and estimate quota usage for default repo.
+        # Warn before running large (> DEFAULT_DAYS) downloads with a repo-agnostic quota reminder.
         start, end = resolve_date_range(args, today=today)
         span_days = (end - start).days + 1
         if span_days > DEFAULT_DAYS:
@@ -299,18 +334,10 @@ def prompt_for_run_options(
                 f"\nNote: {span_days}-day window selected ({start} to {end}). "
                 "Already-cached PRs are skipped automatically."
             )
-            if args.repo == DEFAULT_REPO:
-                est_prs = span_days * 87
-                est_calls = est_prs * 4
-                print(
-                    f"  For {DEFAULT_REPO} (~87 PRs/day, ~4 API calls/PR), a cold pull is "
-                    f"roughly ~{est_prs:,} PRs / ~{est_calls:,} API calls (GitHub quota: 5,000/hr)."
-                )
-            else:
-                print(
-                    "  GitHub's authenticated REST quota is 5,000 requests/hr; "
-                    "smaller business repos typically finish quickly."
-                )
+            print(
+                "  GitHub's authenticated REST quota is 5,000 requests/hr "
+                "(roughly 4 API calls per uncached PR, more when paginated)."
+            )
             confirm = input_fn("Proceed? [Y/n]: ").strip().lower()
             if confirm in {"n", "no"}:
                 print("Cancelled.")
@@ -333,15 +360,17 @@ def prompt_launch_dashboard(input_fn: Callable[[str], str] = input) -> bool:
     return reply not in {"n", "no"}
 
 
-def launch_dashboard(app_path: Path = APP_PATH) -> int:
+def launch_dashboard(app_path: Path = APP_PATH, raw_dir: str | Path | None = None) -> int:
     """Start the Streamlit dashboard using the currently active Python interpreter."""
-    log.info("Launching Streamlit dashboard: %s", app_path)
+    # Use sys.executable so Streamlit runs inside the active .venv even without global PATH setup.
+    cmd = [sys.executable, "-m", "streamlit", "run", str(app_path)]
+    # Forward custom --raw-dir so src/app.py locates the matching manifest.json.
+    if raw_dir is not None and Path(raw_dir).resolve() != DEFAULT_RAW_ROOT.resolve():
+        cmd.extend(["--", "--raw-root", str(raw_dir)])
+
+    log.info("Launching Streamlit dashboard: %s", " ".join(cmd))
     try:
-        # Use sys.executable so Streamlit runs inside the active .venv even without global PATH setup.
-        completed = subprocess.run(
-            [sys.executable, "-m", "streamlit", "run", str(app_path)],
-            check=False,
-        )
+        completed = subprocess.run(cmd, check=False)
         return completed.returncode
     except KeyboardInterrupt:
         # Ctrl+C stops Streamlit cleanly with exit code 0.
@@ -350,6 +379,11 @@ def launch_dashboard(app_path: Path = APP_PATH) -> int:
 
 def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
     """Execute the selected pipeline stages in order and return stage summaries."""
+    if not args.repo or not _is_valid_repo(args.repo):
+        raise ValueError(
+            f"Invalid or missing repository: {args.repo!r}. Expected 'owner/repo'."
+        )
+
     paths = build_paths(args.repo, args.raw_dir, args.data_dir, args.report_dir)
     manifest_path = paths["manifest_path"]
     manifest_window: tuple[date, date] | None = None
@@ -386,7 +420,7 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
     else:
         log.info("Stage 1/3 - Extract: skipped")
         # Reuse the saved manifest window offline unless the caller explicitly passed --start/--end.
-        manifest_window = read_manifest_window(manifest_path)
+        manifest_window = read_manifest_window(manifest_path, expected_repo=args.repo)
         if args.start is not None or args.end is not None:
             window = resolve_date_range(args, today=today)
         elif manifest_window is not None:
@@ -397,9 +431,8 @@ def run_pipeline(args: argparse.Namespace, today: date | None = None) -> dict:
         prs_dir = paths["prs_dir"]
         # Fail with a clear message if no cached pr_*.json bundles exist yet.
         if not prs_dir.exists() or not any(prs_dir.glob("pr_*.json")):
-            raise FileNotFoundError(
-                f"No raw PR files found in '{prs_dir}'. Run without --skip-extract first."
-            )
+            hint = " Run without --skip-extract first." if args.skip_extract else " No PRs were saved during extract."
+            raise FileNotFoundError(f"No raw PR files found in '{prs_dir}'.{hint}")
         t_start, t_end = window if window is not None else (None, None)
         if window is not None:
             log.info(
@@ -472,6 +505,10 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging()
 
+    if not args.repo:
+        log.error("--repo is required in non-interactive mode (example: python main.py --repo owner/name).")
+        return 2
+
     try:
         summary = run_pipeline(args)
     except (FileNotFoundError, ValueError) as exc:
@@ -493,11 +530,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Auto-launch dashboard if requested by flag, or prompt if running interactively.
     if args.launch_dashboard:
-        return launch_dashboard()
+        return launch_dashboard(raw_dir=args.raw_dir)
     if interactive and prompt_launch_dashboard():
-        return launch_dashboard()
+        return launch_dashboard(raw_dir=args.raw_dir)
 
-    log.info("Launch dashboard anytime with: python -m streamlit run src/app.py")
+    if Path(args.raw_dir).resolve() != DEFAULT_RAW_ROOT.resolve():
+        log.info("Launch dashboard anytime with: python -m streamlit run src/app.py -- --raw-root %s", args.raw_dir)
+    else:
+        log.info("Launch dashboard anytime with: python -m streamlit run src/app.py")
     return 0
 
 

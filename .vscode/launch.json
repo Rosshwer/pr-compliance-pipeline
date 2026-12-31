@@ -61,8 +61,7 @@
     {
       "id": "repo",
       "type": "promptString",
-      "description": "GitHub repository (owner/repo)",
-      "default": "home-assistant/core"
+      "description": "GitHub repository in owner/repo format"
     },
     {
       "id": "days",

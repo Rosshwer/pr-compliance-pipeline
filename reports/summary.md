@@ -19,7 +19,7 @@
 ## Key Findings & Risk Signals
 
 * **Merge speed:** Median time from open to merge was **7.38 hours** (average: **140.7 hours**).
-* **Unresolved change requests:** **1** PRs were merged while a reviewer still had an open change request.
+* **Unresolved change requests:** **1** PR was merged while a reviewer still had an open change request.
 * **Stale approvals:** **24** PR(s) were approved on an earlier commit, then updated before merge without a fresh approval.
 * **Self-merged without review:** **11** PR(s) were merged by their own author with zero qualifying human approvals.
 * **Bot-authored PRs:** **24** PR(s) were opened by automation/bots (bots are excluded from counting as human reviewers).
@@ -124,4 +124,4 @@
 * **Chart time buckets:** Used daily UTC buckets (auto-selected because the dataset spans 6.9 days; uses 6-hour up to 3 days and weekly above 21 days).
 * **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` are evaluated; bots, self-reviews, and plain comments cannot satisfy review approval.
 * **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.
-* **Conservative check scope:** GitHub branch-protection rules were inaccessible (HTTP 403) without admin access, so every reported check run and external commit status is evaluated rather than only required checks. A small number of check-only failures may therefore reflect non-blocking jobs.
+* **Conservative check scope:** Branch-protection required-check rules typically require admin access to read via the GitHub API, so every reported check run and external commit status is evaluated rather than only required checks. Some check-only failures may therefore reflect non-blocking jobs.

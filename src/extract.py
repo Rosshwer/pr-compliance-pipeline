@@ -6,7 +6,7 @@ the combined commit status. Later stages read these files and never need to
 call the API again.
 
 Run from the project root (not with the VS Code play button):
-    python -m src.extract --days 2 --limit 5
+    python -m src.extract --repo owner/name --days 2 --limit 5
 """
 
 # --- Built-in Python library imports ---
@@ -15,13 +15,21 @@ import logging                                            # Writes timestamped p
 import random                                             # Adds jitter to exponential retry delays
 import time                                               # Sleeps for rate-limit resets and search pacing
 from datetime import date, datetime, timedelta, timezone  # Computes inclusive UTC date windows and timestamps
-from pathlib import Path                                  # Cross-platform path handling
+from email.utils import parsedate_to_datetime             # Parses RFC 9110 HTTP-date Retry-After headers
 
 # --- Third-party HTTP client ---
 import requests
 
-# --- Project helper imports (from src/utils.py) ---
-from src.utils import load_token, setup_logging, write_json
+# --- Project helpers and shared defaults (from src/utils.py) ---
+from src.utils import (
+    DEFAULT_RAW_ROOT,
+    is_valid_repo,
+    load_token,
+    manifest_path_for_repo,
+    raw_prs_dir,
+    setup_logging,
+    write_json,
+)
 
 # Module-scoped logger ("src.extract").
 log = logging.getLogger(__name__)
@@ -141,27 +149,51 @@ class GitHubClient:
         """Seconds to wait if this reply is a rate-limit rejection, otherwise None."""
         if response.status_code not in (403, 429):
             return None
-        # 1. Explicit Retry-After header (seconds) takes highest priority.
+        # 1. Explicit Retry-After header (seconds or HTTP-date per RFC 9110) takes priority.
         retry_after = response.headers.get("Retry-After")
         if retry_after:
-            return float(retry_after) + 1
+            try:
+                return max(float(retry_after), 0.0) + 1
+            except ValueError:
+                try:
+                    retry_dt = parsedate_to_datetime(retry_after)
+                    if retry_dt is not None:
+                        if retry_dt.tzinfo is None:
+                            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+                        return max(retry_dt.timestamp() - time.time(), 0.0) + 1
+                except (TypeError, ValueError):
+                    pass
         # 2. Primary quota exhausted -> sleep until X-RateLimit-Reset (UTC epoch seconds).
         if response.headers.get("X-RateLimit-Remaining") == "0":
-            reset = float(response.headers.get("X-RateLimit-Reset", 0))
-            return max(reset - time.time(), 0) + 1
+            try:
+                reset = float(response.headers.get("X-RateLimit-Reset", 0))
+            except (TypeError, ValueError):
+                return 60.0
+            return max(reset - time.time(), 0.0) + 1
         # 3. Secondary/abuse limit without timing headers -> conservative 60 s pause.
-        if "rate limit" in response.text.lower():
+        body = response.text.lower()
+        if "rate limit" in body or "secondary rate" in body:
             return 60.0
         return None
 
     def _pause_if_quota_low(self, response):
         """Sleep until the quota resets when only a few calls remain."""
-        remaining = response.headers.get("X-RateLimit-Remaining")
-        if remaining is None or int(remaining) > LOW_QUOTA_THRESHOLD:
+        remaining_raw = response.headers.get("X-RateLimit-Remaining")
+        if remaining_raw is None:
             return
-        reset = float(response.headers.get("X-RateLimit-Reset", 0))
-        # Clamp negative values to 0 in case local clock is slightly ahead of GitHub's reset epoch.
-        wait = max(reset - time.time(), 0) + 1
+        try:
+            remaining = int(remaining_raw)
+        except ValueError:
+            return
+        if remaining > LOW_QUOTA_THRESHOLD:
+            return
+        try:
+            reset = float(response.headers.get("X-RateLimit-Reset", 0))
+            # Clamp negative values to 0 in case local clock is slightly ahead of GitHub's reset epoch.
+            wait = max(reset - time.time(), 0.0) + 1
+        except (TypeError, ValueError):
+            wait = 60.0
+        self.rate_limit_waits += 1
         log.warning("Only %s calls left. Sleeping %.0f s until the quota resets.", remaining, wait)
         time.sleep(wait)
 
@@ -179,6 +211,8 @@ class GitHubClient:
 
 def date_windows(start, end, days):
     """Split start..end (inclusive) into consecutive windows of at most `days` days."""
+    if days < 1:
+        raise ValueError("days must be at least 1.")
     current = start
     while current <= end:
         window_end = min(current + timedelta(days=days - 1), end)
@@ -189,8 +223,8 @@ def date_windows(start, end, days):
 def search_merged_prs(client, repo, start, end):
     """Return the set of PR numbers merged from start to end (inclusive).
 
-    GitHub search shows at most 1,000 results per query, so if a window holds
-    more than that it is split in half and each half is searched separately.
+    GitHub search shows at most 1,000 results per query, so if a window hits
+    or exceeds that cap it is split in half and each half is searched separately.
     """
     query = f"repo:{repo} is:pr is:merged merged:{start.isoformat()}..{end.isoformat()}"
     time.sleep(SEARCH_PAUSE_SECONDS)
@@ -198,15 +232,15 @@ def search_merged_prs(client, repo, start, end):
     data = first.json()
     total = data["total_count"]
 
-    # Recursively halve multi-day windows that exceed GitHub's 1,000-result cap.
-    if total > SEARCH_RESULT_CAP and start < end:
+    # Recursively halve multi-day windows that hit or exceed GitHub's 1,000-result cap.
+    if total >= SEARCH_RESULT_CAP and start < end:
         middle = start + (end - start) // 2
-        log.info("%s..%s has %d results (over the cap). Splitting the window.", start, end, total)
+        log.info("%s..%s has %d results (at/over cap). Splitting the window.", start, end, total)
         return (search_merged_prs(client, repo, start, middle)
                 | search_merged_prs(client, repo, middle + timedelta(days=1), end))
-    if total > SEARCH_RESULT_CAP:
+    if total >= SEARCH_RESULT_CAP:
         # Single-day overflow cannot be split further by calendar date; warn and continue.
-        log.warning("%s has %d merged PRs but only %d can be listed.", start, total, SEARCH_RESULT_CAP)
+        log.warning("%s has %d merged PRs (GitHub lists at most %d).", start, total, SEARCH_RESULT_CAP)
     if data.get("incomplete_results"):
         log.warning("GitHub says the search results for %s..%s may be incomplete.", start, end)
 
@@ -226,7 +260,7 @@ def search_merged_prs(client, repo, start, end):
 # ---------------------------------------------------------------------------
 
 def fetch_pr_bundle(client, repo, number):
-    """Download one PR plus its reviews, check runs and combined commit status."""
+    """Download one PR plus its reviews, check runs, and all pages of combined commit status."""
     pr = client.get(f"/repos/{repo}/pulls/{number}").json()
     head_sha = pr["head"]["sha"]  # Final commit SHA merged into the base branch
     reviews = client.get_paged(f"/repos/{repo}/pulls/{number}/reviews")
@@ -235,9 +269,19 @@ def fetch_pr_bundle(client, repo, number):
         {"filter": "all"},           # Include re-runs so transform can deduplicate by highest ID
         items_key="check_runs",
     )
-    combined_status = client.get(
+    status_resp = client.get(
         f"/repos/{repo}/commits/{head_sha}/status", {"per_page": 100}
-    ).json()
+    )
+    combined_status = status_resp.json()
+    # Collect statuses across all Link-header pages while preserving page 1's top-level fields.
+    statuses = list(combined_status.get("statuses") or [])
+    next_url = status_resp.links.get("next", {}).get("url")
+    while next_url:
+        page = client.get(next_url)
+        statuses.extend(page.json().get("statuses") or [])
+        next_url = page.links.get("next", {}).get("url")
+    combined_status["statuses"] = statuses
+
     return {
         "pr": pr,
         "reviews": reviews,
@@ -251,7 +295,7 @@ def fetch_pr_bundle(client, repo, number):
 # The whole extract stage
 # ---------------------------------------------------------------------------
 
-def run_extract(repo, start, end, out_root="data/raw", refresh=False,
+def run_extract(repo, start, end, out_root=DEFAULT_RAW_ROOT, refresh=False,
                 chunk_days=5, limit=None, client=None):
     """Download all merged PRs for the date range and save them as raw JSON.
 
@@ -260,10 +304,17 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
     Returns a summary dictionary, which is also saved as manifest.json.
     """
     validate_date_range(start, end)
+    if not is_valid_repo(repo):
+        raise ValueError(f"Invalid repository name: {repo!r}. Expected 'owner/repo'.")
+    if chunk_days < 1:
+        raise ValueError("chunk_days must be at least 1.")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be at least 1.")
+
     # Allow injecting a fake client in offline unit tests; otherwise load GITHUB_TOKEN.
     client = client or GitHubClient(load_token())
-    out_dir = Path(out_root) / repo.replace("/", "__")
-    pr_dir = out_dir / "prs"
+    pr_dir = raw_prs_dir(repo, out_root)
+    manifest_path = manifest_path_for_repo(repo, out_root)
 
     # Gather unique merged PR numbers across all chunked search windows.
     numbers = set()
@@ -272,9 +323,13 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
         log.info("Window %s..%s: %d merged PRs", window_start, window_end, len(found))
         numbers |= found
     numbers = sorted(numbers, reverse=True)           # Process newest PR numbers first
-    if limit:
+    total_found = len(numbers)                        # Keep true discovered count before slicing
+    if limit is not None:
         numbers = numbers[:limit]
-    log.info("%d merged PRs to process for %s (%s to %s)", len(numbers), repo, start, end)
+    log.info(
+        "%d merged PRs to process (%d found) for %s (%s to %s)",
+        len(numbers), total_found, repo, start, end,
+    )
 
     # Fetch and cache each PR bundle atomically (indent=None saves compact raw JSON).
     fetched = skipped = 0
@@ -302,7 +357,8 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
         "repo": repo,
         "start": start.isoformat(),
         "end": end.isoformat(),
-        "prs_found": len(numbers),
+        "prs_found": total_found,
+        "prs_targeted": len(numbers),
         "prs_fetched_this_run": fetched,
         "prs_skipped_already_saved": skipped,
         "failures": failures,
@@ -310,7 +366,7 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
         "rate_limit_waits": client.rate_limit_waits,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
-    write_json(out_dir / "manifest.json", manifest)
+    write_json(manifest_path, manifest)
     return manifest
 
 
@@ -320,8 +376,9 @@ def run_extract(repo, start, end, out_root="data/raw", refresh=False,
 
 def parse_args(argv=None):
     """Parse and validate CLI flags for `python -m src.extract`."""
+    default_out = DEFAULT_RAW_ROOT.as_posix()
     parser = argparse.ArgumentParser(description="Download merged PRs and their review/check data.")
-    parser.add_argument("--repo", default="home-assistant/core", help="owner/repo (default: home-assistant/core)")
+    parser.add_argument("--repo", required=True, help="owner/repo to audit (required)")
     parser.add_argument(
         "--days",
         type=int,
@@ -330,13 +387,15 @@ def parse_args(argv=None):
     )
     parser.add_argument("--start", type=date.fromisoformat, help="first merge date, YYYY-MM-DD (overrides --days)")
     parser.add_argument("--end", type=date.fromisoformat, help="last merge date, YYYY-MM-DD (default today, UTC)")
-    parser.add_argument("--out", default="data/raw", help="output folder (default data/raw)")
+    parser.add_argument("--out", default=default_out, help=f"output folder (default {default_out})")
     parser.add_argument("--chunk-days", type=int, default=5, help="search window size in days (default 5)")
     parser.add_argument("--limit", type=int, help="only fetch this many PRs (handy for testing)")
     parser.add_argument("--refresh", action="store_true", help="download PRs again even if already saved")
     args = parser.parse_args(argv)
 
     # Validate bounds before returning parsed arguments.
+    if not is_valid_repo(args.repo):
+        parser.error(f"Invalid --repo {args.repo!r}. Expected 'owner/repo'.")
     if args.days < 1 or args.days > MAX_WINDOW_DAYS:
         parser.error(f"--days must be between 1 and {MAX_WINDOW_DAYS}.")
     if args.chunk_days < 1:
@@ -357,7 +416,11 @@ def main(argv=None):
     setup_logging()
     end = args.end or datetime.now(timezone.utc).date()
     start = args.start or end - timedelta(days=args.days - 1)
-    validate_date_range(start, end)
+    try:
+        validate_date_range(start, end)
+    except ValueError as exc:
+        log.error("%s", exc)
+        raise SystemExit(1) from exc
     manifest = run_extract(args.repo, start, end, out_root=args.out, refresh=args.refresh,
                            chunk_days=args.chunk_days, limit=args.limit)
     log.info("Done: %d fetched, %d skipped, %d failed, %d API calls.",
