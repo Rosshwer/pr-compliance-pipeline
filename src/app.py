@@ -1,6 +1,7 @@
 """Task 5 - Interactive Streamlit PR compliance dashboard."""
 
 # --- Built-in Python library imports ---
+import argparse                       # Supports optional --raw-root override after `--`
 from datetime import date, timedelta  # Handles UTC date bounds and preset day math
 from pathlib import Path              # Cross-platform file path handling
 import sys                            # Adds project root to sys.path for Streamlit imports
@@ -16,14 +17,28 @@ import altair as alt      # Interactive Vega-Lite stacked bar charts with hover 
 import pandas as pd       # Tabular filtering, grouping, and aggregations
 import streamlit as st    # Web UI framework, sidebar controls, caching, and layout
 
-# --- Project helper imports ---
-from src.report import _choose_time_bucket, _failure_reason, _pct
-from src.utils import read_json
+# --- Project helpers and shared defaults ---
+from src.report import (
+    _bool_series,
+    _choose_time_bucket,
+    _display_author,
+    _failure_reason,
+    _is_true,
+    _pct,
+    infer_repo_from_df,
+)
+from src.utils import (
+    DEFAULT_COMPLIANCE_JSON,
+    DEFAULT_COMPLIANCE_PARQUET,
+    DEFAULT_RAW_ROOT,
+    UNKNOWN_REPO_LABEL,
+    manifest_path_for_repo,
+    read_json,
+)
 
-# --- Default input file paths (matching main.py and src/report.py) ---
-DEFAULT_PARQUET_PATH = Path("data/processed/pr_compliance.parquet")
-DEFAULT_JSON_FALLBACK_PATH = Path("data/processed/pr_compliance.json")
-DEFAULT_MANIFEST_PATH = Path("data/raw/home-assistant__core/manifest.json")
+# --- Default input file paths (sourced from src/utils.py) ---
+DEFAULT_PARQUET_PATH = DEFAULT_COMPLIANCE_PARQUET
+DEFAULT_JSON_FALLBACK_PATH = DEFAULT_COMPLIANCE_JSON
 
 # --- Shared visual styling and sidebar option constants ---
 PASS_COLOR = "#2e8b57"
@@ -53,6 +68,14 @@ STRICTNESS_DESCRIPTIONS = {
 }
 
 
+def _parse_raw_root(argv: list[str] | None = None) -> Path:
+    """Read optional `--raw-root` passed after `--` to `streamlit run src/app.py`."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--raw-root", default=DEFAULT_RAW_ROOT.as_posix())
+    args, _ = parser.parse_known_args(argv)
+    return Path(args.raw_root)
+
+
 def load_compliance_data(
     parquet_path: Path = DEFAULT_PARQUET_PATH,
     json_fallback_path: Path | None = DEFAULT_JSON_FALLBACK_PATH,
@@ -71,9 +94,20 @@ def load_compliance_data(
     )
 
 
-def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> dict | None:
-    """Return parsed extract manifest JSON if present, otherwise None."""
-    if manifest_path.exists():
+def resolve_manifest_path(
+    df: pd.DataFrame,
+    raw_root: Path = DEFAULT_RAW_ROOT,
+) -> tuple[Path | None, str]:
+    """Infer `owner/repo` from PR URLs and return `(manifest_path_or_none, repo_name)`."""
+    inferred = infer_repo_from_df(df)
+    if inferred:
+        return manifest_path_for_repo(inferred, raw_root), inferred
+    return None, UNKNOWN_REPO_LABEL
+
+
+def load_manifest(manifest_path: Path | None = None) -> dict | None:
+    """Return parsed extract manifest JSON if a path is provided and exists, else None."""
+    if manifest_path is not None and manifest_path.exists():
         return read_json(manifest_path)
     return None
 
@@ -87,10 +121,10 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         out["failure_reason"] = pd.Series(dtype="object")
         return out
 
-    # Parse ISO-8601 merge timestamps once upfront so filters/charts stay fast.
-    out["merged_dt"] = pd.to_datetime(out["merged_at"], utc=True, format="ISO8601")
+    # Parse ISO-8601 merge timestamps once upfront; coerce bad/missing values to NaT.
+    out["merged_dt"] = pd.to_datetime(out["merged_at"], utc=True, format="ISO8601", errors="coerce")
     out["failure_reason"] = [
-        "" if bool(row["compliant"]) else _failure_reason(row)
+        "" if _is_true(row["compliant"]) else _failure_reason(row)
         for _, row in out.iterrows()
     ]
     return out
@@ -103,25 +137,24 @@ def has_bot_review_data(df: pd.DataFrame) -> bool:
 
 def _policy_failure_reason(row: pd.Series, policy: str) -> str:
     """Build a plain-English failure reason aligned with the active strictness policy."""
-    if bool(row["compliant"]):
+    if _is_true(row["compliant"]):
         return ""
     # Reuse src/report.py's canonical phrasing when running under the default Strict policy.
     if policy == POLICY_STRICT:
         return _failure_reason(row)
 
     reasons = []
-    if not bool(row["review_passed"]):
+    if not _is_true(row["review_passed"]):
         rev_notes = []
-        if bool(row["has_unresolved_changes_requested"]):
+        if _is_true(row["has_unresolved_changes_requested"]):
             rev_notes.append("unresolved change request")
-        if bool(row["approved_on_older_commit"]):
+        if _is_true(row["approved_on_older_commit"]):
             rev_notes.append("approved on older commit only")
         # Include stale bot-approval context only in the bot-reviews tier when column exists.
         if (
             policy == POLICY_BOT_REVIEWS
             and "bot_approved_on_older_commit" in row.index
-            and pd.notna(row["bot_approved_on_older_commit"])
-            and bool(row["bot_approved_on_older_commit"])
+            and _is_true(row["bot_approved_on_older_commit"])
         ):
             rev_notes.append("bot approved on older commit only")
         if not rev_notes:
@@ -131,7 +164,7 @@ def _policy_failure_reason(row: pd.Series, policy: str) -> str:
                 rev_notes.append("no qualifying human approval")
         reasons.append(f"Review: {', '.join(rev_notes)}")
 
-    if not bool(row["checks_passed"]):
+    if not _is_true(row["checks_passed"]):
         # Temporarily mark review_passed=True so _failure_reason() returns only the check text.
         check_row = row.copy()
         check_row["review_passed"] = True
@@ -148,14 +181,16 @@ def apply_strictness_policy(df: pd.DataFrame, policy: str = POLICY_STRICT) -> pd
         return df.copy()
 
     out = df.copy()
-    if "merged_dt" not in out.columns or "failure_reason" not in out.columns:
-        out = prepare_dataframe(out)
+    if "merged_dt" not in out.columns:
+        out["merged_dt"] = pd.to_datetime(
+            out["merged_at"], utc=True, format="ISO8601", errors="coerce"
+        )
 
     # Always derive from the raw counters/flags so switching modes back and forth is idempotent.
-    human_ok = out["approver_count"].fillna(0).astype(int) >= 1
-    no_cr = ~out["has_unresolved_changes_requested"].fillna(False).astype(bool)
-    self_merged = out["self_merged_without_review"].fillna(False).astype(bool)
-    checks_ok = out["checks_passed"].fillna(False).astype(bool)
+    human_ok = pd.to_numeric(out["approver_count"], errors="coerce").fillna(0).astype(int) >= 1
+    no_cr = ~_bool_series(out, "has_unresolved_changes_requested")
+    self_merged = _bool_series(out, "self_merged_without_review")
+    checks_ok = _bool_series(out, "checks_passed")
 
     if policy == POLICY_STRICT:
         review_ok = human_ok & no_cr
@@ -164,7 +199,7 @@ def apply_strictness_policy(df: pd.DataFrame, policy: str = POLICY_STRICT) -> pd
     else:
         # Gracefully treat bot approvals as 0 if reading an older processed file without bot columns.
         bot_ok = (
-            out["bot_approver_count"].fillna(0).astype(int) >= 1
+            pd.to_numeric(out["bot_approver_count"], errors="coerce").fillna(0).astype(int) >= 1
             if "bot_approver_count" in out.columns
             else pd.Series(False, index=out.index)
         )
@@ -172,7 +207,15 @@ def apply_strictness_policy(df: pd.DataFrame, policy: str = POLICY_STRICT) -> pd
 
     out["review_passed"] = review_ok
     out["compliant"] = review_ok & checks_ok
-    out["failure_reason"] = [_policy_failure_reason(row, policy) for _, row in out.iterrows()]
+
+    # Compute failure reasons only for failing rows.
+    reasons = pd.Series("", index=out.index, dtype="object")
+    failing_idx = out.index[~out["compliant"]]
+    if len(failing_idx):
+        reasons.loc[failing_idx] = [
+            _policy_failure_reason(out.loc[idx], policy) for idx in failing_idx
+        ]
+    out["failure_reason"] = reasons
     return out
 
 
@@ -186,15 +229,17 @@ def summarize_policy_impact(df: pd.DataFrame, policy: str) -> dict:
             "bot_review_overrides": 0,
         }
 
-    # Reconstruct Strict pass masks so deltas reflect the exact active filter slice.
-    human_ok = df["approver_count"].fillna(0).astype(int) >= 1
-    no_cr = ~df["has_unresolved_changes_requested"].fillna(False).astype(bool)
+    # Reconstruct both Strict and active-policy pass masks directly from raw counters/flags
+    # so callers get accurate counts even if apply_strictness_policy() hasn't been run yet.
+    human_ok = pd.to_numeric(df["approver_count"], errors="coerce").fillna(0).astype(int) >= 1
+    no_cr = ~_bool_series(df, "has_unresolved_changes_requested")
+    checks_ok = _bool_series(df, "checks_passed")
     strict_review = human_ok & no_cr
-    strict_compliant = strict_review & df["checks_passed"].fillna(False).astype(bool)
+    strict_compliant = strict_review & checks_ok
 
-    self_merged = df["self_merged_without_review"].fillna(False).astype(bool)
+    self_merged = _bool_series(df, "self_merged_without_review")
     bot_ok = (
-        df["bot_approver_count"].fillna(0).astype(int) >= 1
+        pd.to_numeric(df["bot_approver_count"], errors="coerce").fillna(0).astype(int) >= 1
         if "bot_approver_count" in df.columns
         else pd.Series(False, index=df.index)
     )
@@ -202,13 +247,16 @@ def summarize_policy_impact(df: pd.DataFrame, policy: str) -> dict:
     # Credit self-merge overrides first so a PR that is BOTH self-merged and bot-approved is never double-counted.
     self_merge_overrides = (~strict_review) & self_merged & no_cr
     if policy == POLICY_SELF_MERGE:
+        policy_review = (human_ok | self_merged) & no_cr
         bot_review_overrides = pd.Series(False, index=df.index)
     else:
+        policy_review = (human_ok | self_merged | bot_ok) & no_cr
         bot_review_overrides = (~strict_review) & (~self_merged) & bot_ok & no_cr
 
+    policy_compliant = policy_review & checks_ok
     return {
-        "review_flipped": int((df["review_passed"].astype(bool) & ~strict_review).sum()),
-        "compliant_flipped": int((df["compliant"].astype(bool) & ~strict_compliant).sum()),
+        "review_flipped": int((policy_review & ~strict_review).sum()),
+        "compliant_flipped": int((policy_compliant & ~strict_compliant).sum()),
         "self_merge_overrides": int(self_merge_overrides.sum()),
         "bot_review_overrides": int(bot_review_overrides.sum()),
     }
@@ -279,29 +327,33 @@ def filter_prs(
     if "merged_dt" not in filtered.columns or "failure_reason" not in filtered.columns:
         filtered = prepare_dataframe(filtered)
 
-    # 1. Inclusive UTC date range filter.
+    # 1. Inclusive UTC date range filter (drops NaT rows safely).
     if date_range is not None:
         start_date, end_date = date_range
         merged_dates = filtered["merged_dt"].dt.date
-        filtered = filtered[(merged_dates >= start_date) & (merged_dates <= end_date)]
+        filtered = filtered[
+            filtered["merged_dt"].notna()
+            & (merged_dates >= start_date)
+            & (merged_dates <= end_date)
+        ]
 
     # 2. Compliance status dropdown filter.
     if status == "Compliant":
-        filtered = filtered[filtered["compliant"].astype(bool)]
+        filtered = filtered[_bool_series(filtered, "compliant")]
     elif status == "Non-compliant":
-        filtered = filtered[~filtered["compliant"].astype(bool)]
+        filtered = filtered[~_bool_series(filtered, "compliant")]
     elif status == "Failed Review":
-        filtered = filtered[~filtered["review_passed"].astype(bool)]
+        filtered = filtered[~_bool_series(filtered, "review_passed")]
     elif status == "Failed Checks":
-        filtered = filtered[~filtered["checks_passed"].astype(bool)]
+        filtered = filtered[~_bool_series(filtered, "checks_passed")]
 
     # 3. Bot-authored PR toggle (separate from bot-submitted reviews).
     if not include_bots:
-        filtered = filtered[~filtered["author_is_bot"].astype(bool)]
+        filtered = filtered[~_bool_series(filtered, "author_is_bot")]
 
-    # 4. Specific author multiselect filter.
+    # 4. Specific author multiselect filter (normalized so "(deleted)" matches missing accounts).
     if authors:
-        filtered = filtered[filtered["author"].isin(authors)]
+        filtered = filtered[filtered["author"].map(_display_author).isin(authors)]
 
     # 5. Case-insensitive literal substring search across PR #, title, author, and reason.
     query = search_query.strip().lower()
@@ -311,7 +363,7 @@ def filter_prs(
             + " "
             + filtered["title"].fillna("").astype(str)
             + " "
-            + filtered["author"].fillna("").astype(str)
+            + filtered["author"].map(_display_author)
             + " "
             + filtered["failure_reason"].fillna("").astype(str)
         ).str.lower()
@@ -346,14 +398,15 @@ def compute_kpis(df: pd.DataFrame) -> dict:
             "no_checks": 0,
         }
 
-    comp_mask = df["compliant"].astype(bool)
-    rev_mask = df["review_passed"].astype(bool)
-    chk_mask = df["checks_passed"].astype(bool)
+    comp_mask = _bool_series(df, "compliant")
+    rev_mask = _bool_series(df, "review_passed")
+    chk_mask = _bool_series(df, "checks_passed")
 
     compliant = int(comp_mask.sum())
     review_pass = int(rev_mask.sum())
     checks_pass = int(chk_mask.sum())
     both_failed = int((~rev_mask & ~chk_mask).sum())
+    hours = pd.to_numeric(df["time_to_merge_hours"], errors="coerce").dropna()
 
     return {
         "total_prs": total,
@@ -366,27 +419,51 @@ def compute_kpis(df: pd.DataFrame) -> dict:
         "checks_rate": _pct(checks_pass, total),
         "both_failed": both_failed,
         "both_failed_rate": _pct(both_failed, total),
-        "median_hours": round(float(df["time_to_merge_hours"].median()), 2),
-        "mean_hours": round(float(df["time_to_merge_hours"].mean()), 2),
-        "unresolved_cr": int(df["has_unresolved_changes_requested"].astype(bool).sum()),
-        "older_commit": int(df["approved_on_older_commit"].astype(bool).sum()),
-        "self_merged": int(df["self_merged_without_review"].astype(bool).sum()),
-        "bot_prs": int(df["author_is_bot"].astype(bool).sum()),
-        "reruns": int(df["had_check_reruns"].astype(bool).sum()),
-        "no_checks": int(df["no_checks_configured"].astype(bool).sum()),
+        "median_hours": round(float(hours.median()), 2) if not hours.empty else 0.0,
+        "mean_hours": round(float(hours.mean()), 2) if not hours.empty else 0.0,
+        "unresolved_cr": int(_bool_series(df, "has_unresolved_changes_requested").sum()),
+        "older_commit": int(_bool_series(df, "approved_on_older_commit").sum()),
+        "self_merged": int(_bool_series(df, "self_merged_without_review").sum()),
+        "bot_prs": int(_bool_series(df, "author_is_bot").sum()),
+        "reruns": int(_bool_series(df, "had_check_reruns").sum()),
+        "no_checks": int(_bool_series(df, "no_checks_configured").sum()),
     }
 
 
 def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], dict]:
     """Build long-format stacked bar data using Task 4's auto-selected UTC buckets."""
-    merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601")
-    bucket_info = _choose_time_bucket(merged_ts)
+    cols = ["window", "status", "count", "stack_order", "bucket_total", "compliance_pct"]
+    if df.empty:
+        return (
+            pd.DataFrame(columns=cols),
+            [],
+            {
+                "xlabel": "Merge Window (UTC)",
+                "title": "Compliance Rate",
+                "summary_note": "no data",
+            },
+        )
+
+    merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601", errors="coerce")
+    valid_mask = merged_ts.notna()
+    if not valid_mask.any():
+        return (
+            pd.DataFrame(columns=cols),
+            [],
+            {
+                "xlabel": "Merge Window (UTC)",
+                "title": "Compliance Rate",
+                "summary_note": "no valid timestamps",
+            },
+        )
+
+    bucket_info = _choose_time_bucket(merged_ts[valid_mask])
     # Altair displays single-line axis labels more cleanly than Matplotlib's multi-line "\n".
     label_fmt = bucket_info["label_fmt"].replace("\n", " ")
 
     bucket_df = pd.DataFrame({
         "bucket": bucket_info["buckets"],
-        "compliant": df["compliant"].astype(bool),
+        "compliant": _bool_series(df, "compliant")[valid_mask],
     })
     grouped = (
         bucket_df.groupby("bucket")["compliant"]
@@ -394,6 +471,10 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
         .sort_index()
     )
     grouped["non_compliant"] = grouped["total"] - grouped["compliant"]
+
+    # Include the year whenever buckets span across a year boundary (e.g., Dec 31 -> Jan 1).
+    if grouped.index.min().year != grouped.index.max().year:
+        label_fmt = f"{label_fmt} %Y"
 
     # Preserve chronological label order so Altair does not sort month strings alphabetically.
     ordered_labels = [ts.strftime(label_fmt) for ts in grouped.index]
@@ -420,16 +501,16 @@ def build_time_bucket_table(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], 
             "compliance_pct": rate,
         })
 
-    return pd.DataFrame(rows), ordered_labels, bucket_info
+    return pd.DataFrame(rows, columns=cols), ordered_labels, bucket_info
 
 
 def build_control_breakdown_table(df: pd.DataFrame) -> pd.DataFrame:
     """Build long-format stacked bar data for Overall, Code Review, and Automated Checks."""
     total = len(df)
     specs = [
-        ("Overall Compliant", int(df["compliant"].astype(bool).sum())),
-        ("Code Review", int(df["review_passed"].astype(bool).sum())),
-        ("Automated Checks", int(df["checks_passed"].astype(bool).sum())),
+        ("Overall Compliant", int(_bool_series(df, "compliant").sum())),
+        ("Code Review", int(_bool_series(df, "review_passed").sum())),
+        ("Automated Checks", int(_bool_series(df, "checks_passed").sum())),
     ]
     rows = []
     for control, passed in specs:
@@ -466,26 +547,30 @@ def build_top_authors_table(df: pd.DataFrame, limit: int | None = 10) -> pd.Data
     if df.empty:
         return pd.DataFrame(columns=cols)
 
-    failed_df = df[~df["compliant"].astype(bool)]
+    comp_bool = _bool_series(df, "compliant")
+    failed_df = df[~comp_bool]
     if failed_df.empty:
         return pd.DataFrame(columns=cols)
 
-    # Denominator uses all merged PRs by each author in the filtered slice.
-    total_by_author = df.groupby("author", dropna=False)["pr_number"].count()
+    # Normalize missing/deleted logins identically on both sides to prevent KeyError and `nan`.
+    author_key = df["author"].map(_display_author)
+    failed_author_key = failed_df["author"].map(_display_author)
+    total_by_author = author_key.value_counts()
+
     rows = []
-    for author, grp in failed_df.groupby("author", dropna=False):
+    for author, grp in failed_df.groupby(failed_author_key):
         non_comp = len(grp)
         tot_author = int(total_by_author[author])
         rows.append((
-            str(author),
+            author,
             non_comp,
             tot_author,
             _pct(non_comp, tot_author),
-            int((~grp["review_passed"].astype(bool)).sum()),
-            int((~grp["checks_passed"].astype(bool)).sum()),
+            int((~_bool_series(grp, "review_passed")).sum()),
+            int((~_bool_series(grp, "checks_passed")).sum()),
         ))
 
-    # Sort: most non-compliant desc, total merged desc, then author login asc.
+    # Sort: most non-compliant first, total merged desc, then author login asc.
     rows.sort(key=lambda r: (-r[1], -r[2], r[0]))
     if limit is not None:
         rows = rows[:limit]
@@ -511,17 +596,19 @@ def build_pr_display_table(df: pd.DataFrame) -> pd.DataFrame:
     work = df.copy()
     if "merged_dt" not in work.columns or "failure_reason" not in work.columns:
         work = prepare_dataframe(work)
-    work = work.sort_values("merged_dt", ascending=False)
+    work = work.sort_values("merged_dt", ascending=False, na_position="last")
 
     return pd.DataFrame({
-        "PR": work["html_url"].astype(str),
-        "Status": work["compliant"].astype(bool).map({True: "Compliant", False: "Non-compliant"}),
-        "Author": work["author"].astype(str),
-        "Bot": work["author_is_bot"].astype(bool),
-        "Merged At (UTC)": work["merged_dt"].dt.strftime("%Y-%m-%d %H:%M"),
-        "Time to Merge (hrs)": work["time_to_merge_hours"].astype(float).round(2),
-        "Title": work["title"].astype(str),
-        "Failure Reason": work["failure_reason"].astype(str),
+        "PR": work["html_url"].fillna("").astype(str),
+        "Status": _bool_series(work, "compliant").map({True: "Compliant", False: "Non-compliant"}),
+        "Author": work["author"].map(_display_author),
+        "Bot": _bool_series(work, "author_is_bot"),
+        "Merged At (UTC)": work["merged_dt"].dt.strftime("%Y-%m-%d %H:%M").fillna("n/a"),
+        "Time to Merge (hrs)": (
+            pd.to_numeric(work["time_to_merge_hours"], errors="coerce").astype(float).round(2)
+        ),
+        "Title": work["title"].fillna("").astype(str),
+        "Failure Reason": work["failure_reason"].fillna("").astype(str),
         "pr_number": work["pr_number"].astype(int),
     })
 
@@ -629,7 +716,9 @@ def main() -> None:
         layout="wide",
     )
 
-    # --- Load processed dataset and optional extract manifest ---
+    raw_root = _parse_raw_root()
+
+    # --- Load processed dataset and infer matching extract manifest ---
     try:
         base_df = _cached_load_prepared(
             str(DEFAULT_PARQUET_PATH),
@@ -642,17 +731,21 @@ def main() -> None:
         st.info(
             "Run the pipeline first:\n\n"
             "```powershell\n"
-            "python main.py\n"
+            "python main.py --repo owner/name\n"
             "```"
         )
         st.stop()
 
-    manifest = _cached_load_manifest(str(DEFAULT_MANIFEST_PATH), _file_mtime(DEFAULT_MANIFEST_PATH))
-    repo_name = (manifest or {}).get("repo") or "home-assistant/core"
-
     if base_df.empty:
         st.warning("The compliance dataset is empty.")
         st.stop()
+
+    manifest_path, repo_name = resolve_manifest_path(base_df, raw_root=raw_root)
+    manifest = (
+        _cached_load_manifest(str(manifest_path), _file_mtime(manifest_path))
+        if manifest_path is not None
+        else None
+    )
 
     # --- Sidebar: live compliance strictness policy selector ---
     st.sidebar.header("Filters")
@@ -669,20 +762,27 @@ def main() -> None:
     df = apply_strictness_policy(base_df, strictness_policy)
 
     # --- Sidebar: quick-range presets kept in sync with manual date picker ---
-    min_date = df["merged_dt"].min().date()
-    max_date = df["merged_dt"].max().date()
+    valid_dates = df["merged_dt"].dropna()
+    if valid_dates.empty:
+        st.error("No valid `merged_at` timestamps were found in the compliance dataset.")
+        st.stop()
+
+    min_date = valid_dates.min().date()
+    max_date = valid_dates.max().date()
     preset_options, default_preset, unavailable_presets, loaded_span_days = build_day_presets(
         min_date, max_date
     )
 
-    # Reset widget defaults only when a newly loaded dataset has different date bounds.
+    # Reset widget defaults when the loaded repo or date bounds change.
     bounds = (min_date, max_date)
-    if st.session_state.get("_loaded_bounds") != bounds:
-        st.session_state["_loaded_bounds"] = bounds
+    loaded_key = (repo_name, min_date, max_date)
+    if st.session_state.get("_loaded_bounds") != loaded_key:
+        st.session_state["_loaded_bounds"] = loaded_key
         st.session_state["window_preset"] = default_preset
         st.session_state["date_range_input"] = bounds
     elif st.session_state.get("window_preset") not in preset_options:
         st.session_state["window_preset"] = default_preset
+        st.session_state["date_range_input"] = bounds
 
     def _on_preset_change() -> None:
         # Clicking a preset updates the date picker to match that range.
@@ -719,7 +819,10 @@ def main() -> None:
     # Streamlit returns a 1-element tuple while the user is halfway through picking a range.
     if isinstance(picked_dates, tuple):
         if len(picked_dates) == 2:
-            date_range = (picked_dates[0], picked_dates[1])
+            date_range = (
+                min(picked_dates[0], picked_dates[1]),
+                max(picked_dates[0], picked_dates[1]),
+            )
         elif len(picked_dates) == 1:
             date_range = (picked_dates[0], picked_dates[0])
         else:
@@ -730,11 +833,11 @@ def main() -> None:
     # --- Sidebar: status, bot-author, author, and text search filters ---
     status_filter = st.sidebar.selectbox("Compliance status", STATUS_OPTIONS, index=0)
     include_bots = st.sidebar.checkbox("Include bot-authored PRs", value=True)
-    all_authors = sorted(df["author"].dropna().astype(str).unique().tolist())
+    all_authors = sorted(df["author"].map(_display_author).unique().tolist())
     selected_authors = st.sidebar.multiselect("Filter by author", options=all_authors)
     search_query = st.sidebar.text_input(
         "Search PR #, title, author, or reason",
-        placeholder="e.g. 198085, renovate, older commit",
+        placeholder="e.g. 123, dependabot, older commit",
     )
 
     filtered_df = filter_prs(
@@ -750,8 +853,8 @@ def main() -> None:
     st.sidebar.caption(f"Showing **{len(filtered_df)}** of **{len(df)}** merged PRs")
 
     # --- Page header ---
-    span_start = df["merged_dt"].min().strftime("%Y-%m-%d %H:%M UTC")
-    span_end = df["merged_dt"].max().strftime("%Y-%m-%d %H:%M UTC")
+    span_start = valid_dates.min().strftime("%Y-%m-%d %H:%M UTC")
+    span_end = valid_dates.max().strftime("%Y-%m-%d %H:%M UTC")
     st.title("PR Compliance Audit Dashboard")
     st.caption(
         f"Repository: `{repo_name}`  |  Full window: {span_start} to {span_end} ({len(df)} merged PRs)"
@@ -845,10 +948,13 @@ def main() -> None:
 
     chart_col1, chart_col2 = st.columns(2)
     with chart_col1:
-        st.altair_chart(
-            _make_time_chart(time_long_df, ordered_labels, bucket_info),
-            width="stretch",
-        )
+        if time_long_df.empty:
+            st.info("No valid merge timestamps to chart.")
+        else:
+            st.altair_chart(
+                _make_time_chart(time_long_df, ordered_labels, bucket_info),
+                width="stretch",
+            )
     with chart_col2:
         st.altair_chart(_make_control_chart(control_df), width="stretch")
 
@@ -905,7 +1011,7 @@ def main() -> None:
         column_config={
             "PR": st.column_config.LinkColumn(
                 "PR #",
-                display_text=r"pull/(\d+)$",
+                display_text=r"pull/(\d+)/?$",
                 width="small",
             ),
             "Bot": st.column_config.CheckboxColumn("Bot", width=55),
@@ -920,7 +1026,7 @@ def main() -> None:
     with st.expander("Data Quality & Methodology"):
         dup_prs = int(base_df["pr_number"].duplicated().sum())
         missing_merged = int(base_df["merged_dt"].isna().sum())
-        zero_checks = int(base_df["no_checks_configured"].astype(bool).sum())
+        zero_checks = int(_bool_series(base_df, "no_checks_configured").sum())
         bot_cols_status = "available" if has_bot_review_data(base_df) else "not in processed file yet"
         st.markdown(
             f"* **Active strictness policy:** `{strictness_policy}` — {STRICTNESS_DESCRIPTIONS[strictness_policy]}\n"
@@ -931,30 +1037,50 @@ def main() -> None:
             f"* **PRs with zero checks configured:** {zero_checks}\n"
             f"* **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` count; plain comments and unsubmitted pending drafts cannot satisfy review approval.\n"
             f"* **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.\n"
-            f"* **Conservative check scope:** Branch-protection rules were inaccessible (HTTP 403) without admin access, so all reported check runs and external commit statuses are evaluated rather than only required checks."
+            f"* **Conservative check scope:** Branch-protection required-check rules typically require admin access to read via the GitHub API, so all reported check runs and external commit statuses are evaluated rather than only required checks."
         )
-        # Only display extract manifest stats when the saved manifest window covers this dataset.
+        # Only display extract manifest stats when repo and window match this dataset.
         if manifest:
+            m_repo = manifest.get("repo")
             m_start = manifest.get("start")
             m_end = manifest.get("end")
-            manifest_matches = (
+            if m_repo not in (None, repo_name):
+                st.markdown(
+                    f"* **Extract manifest repo mismatch:** Saved manifest is for `{m_repo}`, "
+                    f"while this dataset is for `{repo_name}`; API call and failure stats are omitted."
+                )
+            elif (
                 m_start is not None
                 and m_end is not None
                 and m_start <= min_date.isoformat()
                 and m_end >= max_date.isoformat()
-            )
-            if manifest_matches:
+            ):
                 failures_count = len(manifest.get("failures") or [])
+                prs_found = manifest.get("prs_found")
+                prs_targeted = manifest.get("prs_targeted")
+                found_label = (
+                    f"{prs_found} found ({prs_targeted} targeted)"
+                    if prs_targeted is not None and prs_targeted != prs_found
+                    else f"{prs_found if prs_found is not None else 'n/a'} found"
+                )
+                expected_count = prs_targeted if isinstance(prs_targeted, int) else prs_found
+                mismatch_note = ""
+                if isinstance(expected_count, int) and (expected_count - failures_count) != len(base_df):
+                    mismatch_note = (
+                        f"  \n  *Note: manifest expects {expected_count - failures_count} PR(s) "
+                        f"after {failures_count} failure(s), while this loaded dataset has "
+                        f"{len(base_df)} row(s) (e.g., an offline subset).*"
+                    )
                 st.markdown(
                     f"* **Extract window (manifest):** {m_start} to {m_end}\n"
-                    f"* **PRs found / fetched / cached:** {manifest.get('prs_found', 'n/a')} found — "
+                    f"* **PRs found / fetched / cached:** {found_label} — "
                     f"{manifest.get('prs_fetched_this_run', 'n/a')} fetched this run, "
                     f"{manifest.get('prs_skipped_already_saved', 'n/a')} skipped (already saved)\n"
                     f"* **Extract failures:** {failures_count}\n"
                     f"* **API calls (latest run):** {manifest.get('api_calls_this_run', 'n/a')} "
                     "(counts only PRs fetched in the latest run, not cached PRs)\n"
                     f"* **Rate-limit waits (latest run):** {manifest.get('rate_limit_waits', 'n/a')}\n"
-                    f"* **Extract finished at:** `{manifest.get('finished_at', 'n/a')}`"
+                    f"* **Extract finished at:** `{manifest.get('finished_at', 'n/a')}`{mismatch_note}"
                 )
             else:
                 st.markdown(

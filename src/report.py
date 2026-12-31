@@ -1,7 +1,7 @@
 """Task 4 - Report: export CSV/Parquet, compliance chart, and manager summary."""
 
 # --- Built-in Python library imports ---
-import argparse               # Parses CLI flags like --in, --data-dir, --report-dir, --manifest
+import argparse               # Parses CLI flags like --in, --data-dir, --report-dir, --raw-root, --manifest
 import logging                # Writes timestamped status logs matching transform.py
 from pathlib import Path      # Cross-platform file path handling
 
@@ -11,8 +11,22 @@ matplotlib.use("Agg")         # Headless backend so PNG rendering never opens a 
 import matplotlib.pyplot as plt
 import pandas as pd
 
-# --- Project helper imports (from src/utils.py) ---
-from src.utils import read_json, setup_logging
+# --- Project helpers and shared defaults (from src/utils.py) ---
+from src.utils import (
+    DEFAULT_CHART_FILENAME,
+    DEFAULT_COMPLIANCE_CSV,
+    DEFAULT_COMPLIANCE_JSON,
+    DEFAULT_COMPLIANCE_PARQUET,
+    DEFAULT_PROCESSED_DIR,
+    DEFAULT_RAW_ROOT,
+    DEFAULT_REPORT_DIR,
+    DEFAULT_SUMMARY_FILENAME,
+    UNKNOWN_REPO_LABEL,
+    manifest_path_for_repo,
+    parse_repo_from_pr_url,
+    read_json,
+    setup_logging,
+)
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +34,48 @@ log = logging.getLogger(__name__)
 def _pct(part: int, total: int) -> float:
     """Return percentage rounded to 1 decimal place (0.0 if total is zero)."""
     return round((part / total) * 100, 1) if total else 0.0
+
+
+def _is_true(value) -> bool:
+    """Return True only for non-null truthy values (prevents bool(NaN) == True)."""
+    return bool(value) if pd.notna(value) else False
+
+
+def _bool_series(df: pd.DataFrame, col: str) -> pd.Series:
+    """Return a clean non-null boolean Series for `col` without pandas fillna warnings."""
+    return df[col].map(_is_true).astype(bool)
+
+
+def _display_author(value) -> str:
+    """Format author logins, replacing missing/deleted/blank accounts cleanly."""
+    if value is None or pd.isna(value):
+        return "(deleted)"
+    text = str(value).strip()
+    return text if text else "(deleted)"
+
+
+def _md_cell(value) -> str:
+    """Escape pipe characters and collapse newlines for safe Markdown table cells."""
+    if value is None or pd.isna(value):
+        return ""
+    return (
+        str(value)
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "\\|")
+    )
+
+
+def infer_repo_from_df(df: pd.DataFrame) -> str | None:
+    """Extract a validated `owner/repo` from the first GitHub PR URL in `df`, if available."""
+    if df.empty or "html_url" not in df.columns:
+        return None
+    for url in df["html_url"].dropna().astype(str):
+        repo = parse_repo_from_pr_url(url)
+        if repo:
+            return repo
+    return None
 
 
 def _choose_time_bucket(merged_ts: pd.Series) -> dict:
@@ -75,26 +131,26 @@ def _extract_failed_check_names(value) -> list[str]:
     if isinstance(value, (list, tuple, set)) or (
         pd.api.types.is_list_like(value) and not isinstance(value, dict)
     ):
-        return [str(item) for item in value if item is not None and str(item)]
+        return [str(item) for item in value if pd.notna(item) and str(item)]
     return []
 
 
 def _failure_reason(row: pd.Series) -> str:
     """Build a plain-English reason string for one non-compliant PR."""
     reasons = []
-    if not row["review_passed"]:
+    if not _is_true(row["review_passed"]):
         rev_notes = []
-        if row["has_unresolved_changes_requested"]:
+        if _is_true(row["has_unresolved_changes_requested"]):
             rev_notes.append("unresolved change request")
-        if row["approved_on_older_commit"]:
+        if _is_true(row["approved_on_older_commit"]):
             rev_notes.append("approved on older commit only")
-        if row["self_merged_without_review"]:
+        if _is_true(row["self_merged_without_review"]):
             rev_notes.append("self-merged without review")
         label = ", ".join(rev_notes) if rev_notes else "no qualifying human approval"
         reasons.append(f"Review: {label}")
 
-    if not row["checks_passed"]:
-        if row["no_checks_configured"]:
+    if not _is_true(row["checks_passed"]):
+        if _is_true(row["no_checks_configured"]):
             reasons.append("Checks: none configured")
         else:
             failed_names = _extract_failed_check_names(row["failed_checks"])
@@ -131,18 +187,26 @@ def save_tabular_exports(df: pd.DataFrame, csv_path: Path, parquet_path: Path) -
 def build_compliance_chart(
     df: pd.DataFrame,
     out_path: Path,
-    repo_name: str = "home-assistant/core",
+    repo_name: str = UNKNOWN_REPO_LABEL,
 ) -> None:
     """Create a 2-panel PNG: auto-bucketed compliance volume and control pass/fail counts."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Parse ISO timestamps into UTC datetime objects without mutating `df`.
     merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601")
-    bucket_info = _choose_time_bucket(merged_ts)
+    valid_mask = merged_ts.notna()
+    if not valid_mask.any():
+        raise ValueError("No valid merged_at timestamps found; cannot build compliance chart.")
+
+    valid_ts = merged_ts[valid_mask]
+    bucket_info = _choose_time_bucket(valid_ts)
+    comp_bool = _bool_series(df, "compliant")
+    rev_bool = _bool_series(df, "review_passed")
+    chk_bool = _bool_series(df, "checks_passed")
 
     bucket_df = pd.DataFrame({
         "bucket": bucket_info["buckets"],
-        "compliant": df["compliant"].astype(bool),
+        "compliant": comp_bool[valid_mask],
     })
 
     grouped = (
@@ -194,9 +258,9 @@ def build_compliance_chart(
     total_prs = len(df)
     controls = ["Overall\nCompliant", "Code\nReview", "Automated\nChecks"]
     passed_counts = [
-        int(df["compliant"].sum()),
-        int(df["review_passed"].sum()),
-        int(df["checks_passed"].sum()),
+        int(comp_bool.sum()),
+        int(rev_bool.sum()),
+        int(chk_bool.sum()),
     ]
     failed_counts = [total_prs - p for p in passed_counts]
 
@@ -237,34 +301,48 @@ def build_compliance_chart(
 
 def build_summary_markdown(
     df: pd.DataFrame,
-    chart_filename: str = "compliance_chart.png",
+    chart_filename: str = DEFAULT_CHART_FILENAME,
     manifest: dict | None = None,
 ) -> str:
     """Generate a plain-language manager summary in Markdown."""
     total_prs = len(df)
-    compliant = int(df["compliant"].sum())
-    review_pass = int(df["review_passed"].sum())
-    checks_pass = int(df["checks_passed"].sum())
+    comp_bool = _bool_series(df, "compliant")
+    rev_bool = _bool_series(df, "review_passed")
+    chk_bool = _bool_series(df, "checks_passed")
 
-    review_only_fail = int((~df["review_passed"] & df["checks_passed"]).sum())
-    checks_only_fail = int((df["review_passed"] & ~df["checks_passed"]).sum())
-    both_fail = int((~df["review_passed"] & ~df["checks_passed"]).sum())
+    compliant = int(comp_bool.sum())
+    review_pass = int(rev_bool.sum())
+    checks_pass = int(chk_bool.sum())
 
-    bot_prs = int(df["author_is_bot"].sum())
-    older_commit = int(df["approved_on_older_commit"].sum())
-    unresolved_cr = int(df["has_unresolved_changes_requested"].sum())
-    self_merged = int(df["self_merged_without_review"].sum())
-    no_checks = int(df["no_checks_configured"].sum())
-    reruns = int(df["had_check_reruns"].sum())
+    review_only_fail = int((~rev_bool & chk_bool).sum())
+    checks_only_fail = int((rev_bool & ~chk_bool).sum())
+    both_fail = int((~rev_bool & ~chk_bool).sum())
 
-    median_hours = round(float(df["time_to_merge_hours"].median()), 2)
-    mean_hours = round(float(df["time_to_merge_hours"].mean()), 2)
+    bot_prs = int(_bool_series(df, "author_is_bot").sum())
+    older_commit = int(_bool_series(df, "approved_on_older_commit").sum())
+    unresolved_cr = int(_bool_series(df, "has_unresolved_changes_requested").sum())
+    self_merged = int(_bool_series(df, "self_merged_without_review").sum())
+    no_checks = int(_bool_series(df, "no_checks_configured").sum())
+    reruns = int(_bool_series(df, "had_check_reruns").sum())
+
+    hours = df["time_to_merge_hours"].dropna()
+    median_hours = round(float(hours.median()), 2) if not hours.empty else 0.0
+    mean_hours = round(float(hours.mean()), 2) if not hours.empty else 0.0
 
     merged_ts = pd.to_datetime(df["merged_at"], utc=True, format="ISO8601")
-    span_start = merged_ts.min().strftime("%Y-%m-%d %H:%M UTC")
-    span_end = merged_ts.max().strftime("%Y-%m-%d %H:%M UTC")
-    bucket_note = _choose_time_bucket(merged_ts)["summary_note"]
-    repo_name = (manifest or {}).get("repo") or "home-assistant/core"
+    valid_ts = merged_ts.dropna()
+    if valid_ts.empty:
+        span_start = span_end = "n/a"
+        bucket_note = "unavailable (no valid merged_at timestamps)"
+    else:
+        span_start = valid_ts.min().strftime("%Y-%m-%d %H:%M UTC")
+        span_end = valid_ts.max().strftime("%Y-%m-%d %H:%M UTC")
+        bucket_note = _choose_time_bucket(valid_ts)["summary_note"]
+
+    # Prefer manifest repo, then infer from PR URLs, then neutral unknown label.
+    repo_name = (manifest or {}).get("repo") or infer_repo_from_df(df) or UNKNOWN_REPO_LABEL
+    cr_phrase = "PR was" if unresolved_cr == 1 else "PRs were"
+    no_checks_word = "PR" if no_checks == 1 else "PRs"
 
     lines = [
         "# PR Compliance Audit Summary",
@@ -288,31 +366,35 @@ def build_summary_markdown(
         "## Key Findings & Risk Signals",
         "",
         f"* **Merge speed:** Median time from open to merge was **{median_hours} hours** (average: **{mean_hours} hours**).",
-        f"* **Unresolved change requests:** **{unresolved_cr}** PRs were merged while a reviewer still had an open change request.",
+        f"* **Unresolved change requests:** **{unresolved_cr}** {cr_phrase} merged while a reviewer still had an open change request.",
         f"* **Stale approvals:** **{older_commit}** PR(s) were approved on an earlier commit, then updated before merge without a fresh approval.",
         f"* **Self-merged without review:** **{self_merged}** PR(s) were merged by their own author with zero qualifying human approvals.",
         f"* **Bot-authored PRs:** **{bot_prs}** PR(s) were opened by automation/bots (bots are excluded from counting as human reviewers).",
-        f"* **Check reliability:** **{reruns}** PR(s) required at least one CI check re-run; **{no_checks}** PRs had zero checks configured.",
+        f"* **Check reliability:** **{reruns}** PR(s) required at least one CI check re-run; **{no_checks}** {no_checks_word} had zero checks configured.",
         "",
         "## Top 5 Authors with Non-Compliant Merges",
         "",
     ]
 
-    failed_df = df[~df["compliant"]].sort_values("pr_number")
+    failed_df = df[~comp_bool].sort_values("pr_number")
     if failed_df.empty:
         lines.append("No authors had non-compliant merges in this window.")
     else:
-        total_by_author = df.groupby("author", dropna=False)["pr_number"].count()
+        # Normalize missing/deleted logins identically on both sides to prevent KeyError and `nan`.
+        author_key = df["author"].map(_display_author)
+        failed_author_key = failed_df["author"].map(_display_author)
+        total_by_author = author_key.value_counts()
+
         author_rows = []
-        for author, grp in failed_df.groupby("author", dropna=False):
+        for author, grp in failed_df.groupby(failed_author_key):
             non_comp = len(grp)
             tot_author = int(total_by_author[author])
-            rev_fail = int((~grp["review_passed"]).sum())
-            chk_fail = int((~grp["checks_passed"]).sum())
+            rev_fail = int((~_bool_series(grp, "review_passed")).sum())
+            chk_fail = int((~_bool_series(grp, "checks_passed")).sum())
             author_rows.append((author, non_comp, tot_author, rev_fail, chk_fail))
 
         # Most non-compliant first, then highest total PRs, then alphabetical tie-break.
-        author_rows.sort(key=lambda r: (-r[1], -r[2], str(r[0])))
+        author_rows.sort(key=lambda r: (-r[1], -r[2], r[0]))
         top_rows = author_rows[:5]
 
         lines.extend([
@@ -320,9 +402,8 @@ def build_summary_markdown(
             "|---|---|---|---|---|",
         ])
         for author, non_comp, tot_author, rev_fail, chk_fail in top_rows:
-            safe_author = str(author).replace("|", "\\|")
             lines.append(
-                f"| `{safe_author}` | {non_comp} | {tot_author} | "
+                f"| `{_md_cell(author)}` | {non_comp} | {tot_author} | "
                 f"{_pct(non_comp, tot_author):.1f}% | {rev_fail} review, {chk_fail} checks |"
             )
 
@@ -340,11 +421,21 @@ def build_summary_markdown(
             "|---|---|---|---|---|",
         ])
         for _, row in failed_df.iterrows():
-            safe_title = str(row["title"]).replace("|", "\\|")
-            safe_reason = _failure_reason(row).replace("|", "\\|")
-            pr_link = f"[#{int(row['pr_number'])}]({row['html_url']})"
+            safe_author = _md_cell(_display_author(row["author"]))
+            safe_title = _md_cell(row["title"])
+            safe_reason = _md_cell(_failure_reason(row))
+            pr_num = int(row["pr_number"])
+            html_url = row["html_url"]
+            pr_link = (
+                f"[#{pr_num}]({html_url})"
+                if pd.notna(html_url) and str(html_url).strip()
+                else f"#{pr_num}"
+            )
+            hours_display = (
+                row["time_to_merge_hours"] if pd.notna(row["time_to_merge_hours"]) else "n/a"
+            )
             lines.append(
-                f"| {pr_link} | `{row['author']}` | {row['time_to_merge_hours']} | "
+                f"| {pr_link} | `{safe_author}` | {hours_display} | "
                 f"{safe_reason} | {safe_title} |"
             )
 
@@ -362,9 +453,17 @@ def build_summary_markdown(
 
     if manifest:
         failures_count = len(manifest.get("failures") or [])
+        found = manifest.get("prs_found", "n/a")
+        targeted = manifest.get("prs_targeted")
+        # Show targeted count when --limit caused a subset of discovered PRs to be processed.
+        found_label = (
+            f"{found} found ({targeted} targeted)"
+            if targeted is not None and targeted != found
+            else f"{found} found"
+        )
         lines.extend([
             f"* **Extract window (manifest):** {manifest.get('start', 'n/a')} to {manifest.get('end', 'n/a')}",
-            f"* **PRs found / fetched / cached:** {manifest.get('prs_found', 'n/a')} found — "
+            f"* **PRs found / fetched / cached:** {found_label} — "
             f"{manifest.get('prs_fetched_this_run', 'n/a')} fetched this run, "
             f"{manifest.get('prs_skipped_already_saved', 'n/a')} skipped (already saved)",
             f"* **Extract failures:** {failures_count}",
@@ -385,7 +484,7 @@ def build_summary_markdown(
         f"* **Chart time buckets:** Used {bucket_note}.",
         "* **Pre-merge cutoff:** Only reviews submitted at or before `merged_at` are evaluated; bots, self-reviews, and plain comments cannot satisfy review approval.",
         "* **Check deduplication:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`). Both `success` and `skipped` count as passing.",
-        "* **Conservative check scope:** GitHub branch-protection rules were inaccessible (HTTP 403) without admin access, so every reported check run and external commit status is evaluated rather than only required checks. A small number of check-only failures may therefore reflect non-blocking jobs.",
+        "* **Conservative check scope:** Branch-protection required-check rules typically require admin access to read via the GitHub API, so every reported check run and external commit status is evaluated rather than only required checks. Some check-only failures may therefore reflect non-blocking jobs.",
         "",
     ])
 
@@ -393,10 +492,10 @@ def build_summary_markdown(
 
 
 def run_report(
-    in_path: str = "data/processed/pr_compliance.json",
-    data_dir: str = "data/processed",
-    report_dir: str = "reports",
-    manifest_path: str | None = None,
+    in_path: str | Path = DEFAULT_COMPLIANCE_JSON,
+    data_dir: str | Path = DEFAULT_PROCESSED_DIR,
+    report_dir: str | Path = DEFAULT_REPORT_DIR,
+    manifest_path: str | Path | None = None,
 ) -> dict:
     """Load processed compliance JSON and generate CSV, Parquet, PNG, and summary.md."""
     records = read_json(Path(in_path))
@@ -411,13 +510,13 @@ def run_report(
         else:
             log.warning("Manifest not found at %s; skipping extract stats.", mp)
 
-    repo_name = (manifest or {}).get("repo") or "home-assistant/core"
     df = pd.DataFrame(records)
+    repo_name = (manifest or {}).get("repo") or infer_repo_from_df(df) or UNKNOWN_REPO_LABEL
 
-    csv_path = Path(data_dir) / "pr_compliance.csv"
-    parquet_path = Path(data_dir) / "pr_compliance.parquet"
-    chart_path = Path(report_dir) / "compliance_chart.png"
-    summary_path = Path(report_dir) / "summary.md"
+    csv_path = Path(data_dir) / DEFAULT_COMPLIANCE_CSV.name
+    parquet_path = Path(data_dir) / DEFAULT_COMPLIANCE_PARQUET.name
+    chart_path = Path(report_dir) / DEFAULT_CHART_FILENAME
+    summary_path = Path(report_dir) / DEFAULT_SUMMARY_FILENAME
 
     save_tabular_exports(df, csv_path, parquet_path)
     build_compliance_chart(df, chart_path, repo_name=repo_name)
@@ -430,6 +529,7 @@ def run_report(
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(summary_text, encoding="utf-8")
 
+    compliant_count = int(_bool_series(df, "compliant").sum())
     log.info("Wrote CSV -> %s", csv_path)
     log.info("Wrote Parquet -> %s", parquet_path)
     log.info("Wrote chart -> %s", chart_path)
@@ -437,8 +537,8 @@ def run_report(
 
     return {
         "total_prs": len(df),
-        "compliant_prs": int(df["compliant"].sum()),
-        "compliance_rate": _pct(int(df["compliant"].sum()), len(df)),
+        "compliant_prs": compliant_count,
+        "compliance_rate": _pct(compliant_count, len(df)),
         "csv_path": str(csv_path),
         "parquet_path": str(parquet_path),
         "chart_path": str(chart_path),
@@ -448,19 +548,39 @@ def run_report(
 
 def main() -> None:
     """CLI entry point for `python -m src.report`."""
+    default_in = DEFAULT_COMPLIANCE_JSON.as_posix()
+    default_data_dir = DEFAULT_PROCESSED_DIR.as_posix()
+    default_report_dir = DEFAULT_REPORT_DIR.as_posix()
+    default_raw_root = DEFAULT_RAW_ROOT.as_posix()
+
     parser = argparse.ArgumentParser(description="Generate compliance exports, chart, and summary.")
-    parser.add_argument("--in", dest="in_path", default="data/processed/pr_compliance.json")
-    parser.add_argument("--data-dir", default="data/processed")
-    parser.add_argument("--report-dir", default="reports")
+    parser.add_argument("--in", dest="in_path", default=default_in)
+    parser.add_argument("--data-dir", default=default_data_dir)
+    parser.add_argument("--report-dir", default=default_report_dir)
+    parser.add_argument(
+        "--raw-root",
+        default=default_raw_root,
+        help=f"Root folder used to auto-detect manifest.json when --manifest is omitted (default {default_raw_root}).",
+    )
     parser.add_argument(
         "--manifest",
-        default="data/raw/home-assistant__core/manifest.json",
-        help="Optional path to extract manifest.json for Data Quality stats.",
+        default=None,
+        help="Optional path to extract manifest.json (auto-detected from PR URLs under --raw-root if omitted).",
     )
     args = parser.parse_args()
 
     setup_logging()
-    run_report(args.in_path, args.data_dir, args.report_dir, args.manifest)
+    manifest_arg = args.manifest
+    if manifest_arg is None and Path(args.in_path).exists():
+        records = read_json(Path(args.in_path))
+        if isinstance(records, list) and records:
+            inferred = infer_repo_from_df(pd.DataFrame(records))
+            if inferred:
+                candidate = manifest_path_for_repo(inferred, args.raw_root)
+                if candidate.exists():
+                    manifest_arg = str(candidate)
+
+    run_report(args.in_path, args.data_dir, args.report_dir, manifest_arg)
 
 
 if __name__ == "__main__":
