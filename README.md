@@ -1,82 +1,128 @@
 # PR Compliance Pipeline
 
-Audits merged pull requests from any GitHub repository (`owner/repo`) to verify whether each PR satisfied **code review** and **automated check** rules before merging.
+Audits merged pull requests from any GitHub repository (`owner/repo`) to check whether each PR passed **code review** and **automated check** controls before merging. Outputs an interactive dashboard, a shareable Markdown summary, a PNG overview chart, and CSV/Parquet datasets.
 
-## Current Audit Snapshot
+## How It Works
 
-- **Repository:** `home-assistant/core`
-- **Window:** `2026-12-07` to `2026-12-13` UTC (**607** merged PRs)
-- **Strict baseline (default):** **540 / 607 (89.0%)** — Code Review `589 / 607 (97.0%)`, Automated Checks `556 / 607 (91.6%)`, Failed Both `2 / 607 (0.3%)`
-- **Merge speed:** Median **7.38 hrs** (average **140.7 hrs**)
-- **Reports:** See [`reports/summary.md`](reports/summary.md) and [`reports/compliance_chart.png`](reports/compliance_chart.png)
-- **Architecture & edge-case rules:** See [`docs/design.md`](docs/design.md)
+Each run executes three stages in order (plus an optional dashboard launch):
 
-### Strictness Toggle Comparison (Dashboard)
+1. **Extract (`src/extract.py`)** — Fetches merged PRs, reviews, GitHub Actions check runs, and commit statuses from the GitHub REST API for the chosen UTC date range (1–30 days max). Saves one cached JSON bundle per PR plus a `manifest.json` run log under `data/raw/{owner}__{repo}/`. Re-runs skip PRs that are already cached unless `--refresh` is used.
+2. **Transform (`src/transform.py`)** — Evaluates compliance rules offline against the cached PR files and writes `data/processed/pr_compliance.json`.
+3. **Report (`src/report.py`)** — Reads the processed JSON and overwrites:
+   - `data/processed/pr_compliance.csv` and `data/processed/pr_compliance.parquet`
+   - `reports/compliance_chart.png`
+   - `reports/summary.md`
+4. **Dashboard (`src/app.py`)** — Launches a local Streamlit app reading the latest `data/processed/` dataset and matching `manifest.json` (inferred from the PR URLs).
 
-| Policy | Overall Compliant | Code Review | Automated Checks | Failed Both | Change vs Strict |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Strict** | 540 / 607 (89.0%) | 589 / 607 (97.0%) | 556 / 607 (91.6%) | 2 / 607 (0.3%) | Baseline |
-| **Allow Self-Merge** | 550 / 607 (90.6%) | 600 / 607 (98.8%) | 556 / 607 (91.6%) | 1 / 607 (0.2%) | +10 compliant, +11 review |
-| **Allow Self-Merge + Bot Reviews** | 550 / 607 (90.6%) | 600 / 607 (98.8%) | 556 / 607 (91.6%) | 1 / 607 (0.2%) | +10 compliant, +11 review (0 bot overrides) |
+> **Important:** `data/raw/` stores cached files per repository (`{owner}__{repo}/`), while `data/processed/` and `reports/` always reflect the **most recent run**. Running a new repository or date window overwrites the previous exports, chart, `summary.md`, and dashboard view. Raw PR files from earlier runs remain cached so you can regenerate any previous report offline with zero API calls.
 
-In this window, bots submitted only `COMMENTED` or `DISMISSED` reviews (zero formal `APPROVED` or `CHANGES_REQUESTED` verdicts): `copilot-pull-request-reviewer[bot]` (1,379 `COMMENTED`), `github-actions[bot]` (15 `COMMENTED`), `chatgpt-codex-connector[bot]` (6 `COMMENTED`), and `home-assistant[bot]` (6 `DISMISSED`). Formal pre-merge bot approvals on `head_sha` are automatically counted when auditing repos or windows that use them.
+## One-Time Setup
 
-## Setup
+### 1. Install Python and dependencies
 
-1. Create and activate a virtual environment, then install dependencies:
+```powershell
+# Windows (PowerShell)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
 
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   ```
+On macOS/Linux, activate with `source .venv/bin/activate` before running `pip install`.
 
-2. Create a `.env` file in the project root (matching `.env.example`) with a GitHub personal access token:
+### 2. Add a GitHub Token
 
-   ```text
-   GITHUB_TOKEN=your_github_token_here
-   ```
+Copy `.env.example` to `.env` in the project root and set a GitHub personal access token (`Contents` / `Pull requests` read access — `Public repositories (read-only)` for public repos, or the appropriate org read scope for private repos):
 
-## Running the Pipeline
+```text
+GITHUB_TOKEN=your_github_token_here
+```
 
-### Interactive Setup (Recommended)
+Never commit `.env` to Git.
 
-Run `main.py` with no flags in an interactive terminal:
+## Quick Start (Recommended for Day-to-Day Use)
+
+### Option A: Press Play in VS Code
+
+1. Open this folder in VS Code.
+2. Open **Run and Debug** from the left sidebar (or press `Ctrl+Shift+D`).
+3. Select **`PR Pipeline (Interactive)`** from the dropdown at the top.
+4. Click the green **Play** button (or press `F5`).
+5. Follow the terminal prompts:
+   - **Repository:** enter `owner/repo` (required; blank or invalid input re-prompts).
+   - **Run mode:** choose `[1]` **Pull from GitHub + Analyze**, or `[2]` **Offline only** using cached raw PR files.
+   - **Date window:** choose an inclusive UTC range (**1–30 days max**). Pulls over 7 days display a rate-limit reminder and ask for confirmation; offline mode defaults to the saved `manifest.json` window.
+   - **Launch dashboard:** press `Enter` (or `y`) when finished to open `http://localhost:8501`.
+
+Other VS Code presets in `.vscode/launch.json`:
+
+- **`PR Pipeline (Quick Pick -> Dashboard)`** — prompts for `owner/repo` and lookback window (`1`, `7`, `14`, or `30` days), runs automatically, and opens the dashboard.
+- **`PR Pipeline (Offline Only -> Dashboard)`** — skips GitHub API calls, rebuilds outputs from cached files for the selected repo, and opens the dashboard.
+- **`Launch Dashboard Only`** — opens the dashboard directly using the last generated dataset.
+
+### Option B: Run from the Terminal
 
 ```powershell
 python main.py
 ```
 
-The setup prompt walks you through:
+## Viewing & Using the Outputs
 
-1. **Repository** (`owner/repo`, required — no default; re-prompts if blank or invalid)
-2. **Run mode** (`[1]` Pull from GitHub + Analyze, or `[2]` Offline only using cached raw PR files)
-3. **Date window** (inclusive UTC, **1–30 days max**; shows a generic API quota reminder and asks confirmation for pulls over 7 days, or defaults to the saved `manifest.json` window in offline mode)
-4. **Dashboard launch** (prompts to open the Streamlit app when finished)
+### Shareable Files
 
-### Non-Interactive CLI Flags
+After a run finishes, share or archive these generated files:
 
-Pass explicit flags for scripted or CI runs (`--repo` is required):
+- **`reports/summary.md`** — Executive overview with compliance rates, risk signals, top non-compliant authors, a full non-compliant PR table with links, and methodology notes.
+- **`reports/compliance_chart.png`** — Visual summary auto-bucketed in UTC (6-hour buckets up to 3 days, daily up to 21 days, Monday-aligned weekly above 21 days).
+- **`data/processed/pr_compliance.csv`** — Spreadsheet-friendly export (one row per merged PR).
+- **`data/processed/pr_compliance.parquet`** — Typed export used by the dashboard.
+
+### Interactive Dashboard
+
+To reopen the dashboard later without re-running the pipeline:
 
 ```powershell
-# Pull the last 7 days (default) and generate all outputs
-python main.py --repo owner/repo --days 7
-
-# Explicit inclusive UTC date range (max 30 days)
-python main.py --repo owner/repo --start 2026-12-07 --end 2026-12-13 --no-prompt
-
-# Offline re-run using cached PRs and the saved manifest.json window (0 API calls)
-python main.py --repo owner/repo --skip-extract --no-prompt
-
-# Run and immediately open the Streamlit dashboard
-python main.py --repo owner/repo --skip-extract --no-prompt --launch-dashboard
+python -m streamlit run src/app.py
 ```
 
-Key flags:
+If raw files live outside `data/raw`, pass the custom root folder after `--`:
+
+```powershell
+python -m streamlit run src/app.py -- --raw-root path/to/raw
+```
+
+Key controls inside the dashboard (open at `http://localhost:8501`):
+
+- **Compliance Strictness Toggle** (sidebar) — Switch live between:
+  - **Strict** *(default)*: Requires at least 1 pre-merge human approval on the final commit, zero unresolved human change requests, and all automated checks passing.
+  - **Allow Self-Merge**: Also passes PRs merged by their own author without an external human approval (unresolved change requests and failing checks still fail).
+  - **Allow Self-Merge + Bot Reviews**: Additionally counts formal pre-merge bot `APPROVED` verdicts on the final commit. Unresolved human change requests and failing checks still fail, and bot change requests do not retroactively fail PRs that passed `Strict`.
+  - Switching policies updates KPIs, charts, risk signals, author rankings, the PR table, and the downloadable CSV without modifying saved files.
+- **Quick-range presets (UTC)** — `1D`, `7D`, `14D`, `30D`, `All`, and `Custom`, scoped automatically to the loaded dataset.
+- **Filters & gap warnings** — Flags calendar days with zero merged PRs, and filters by date range, compliance status, bot-authored PRs, author (missing/deleted accounts appear as `(deleted)`), and search text (PR #, title, author, or failure reason).
+- **CSV export** — Downloads the currently filtered view as `pr_compliance_filtered.csv`.
+
+## Scripted / Automation CLI Usage
+
+For scheduled jobs or CI pipelines, pass explicit flags (`--repo` is required in non-interactive mode):
+
+```powershell
+# Pull the last 7 UTC days and generate all outputs
+python main.py --repo owner/repo --days 7 --no-prompt
+
+# Pull an explicit inclusive UTC date window (max 30 days)
+python main.py --repo owner/repo --start YYYY-MM-DD --end YYYY-MM-DD --no-prompt
+
+# Rebuild outputs offline from cached raw PR files (0 API calls)
+python main.py --repo owner/repo --skip-extract --no-prompt
+
+# Run a small smoke test capped at 5 PRs using isolated folders
+python main.py --repo owner/repo --days 7 --limit 5 --no-prompt `
+  --raw-dir tmp_raw --data-dir tmp_proc --report-dir tmp_rep
+```
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--repo` | Required (non-interactive) | Target GitHub repository in `owner/repo` format (no spaces, backslashes, or `.`/`..` segments) |
+| `--repo` | Required (non-interactive) | Target GitHub repository in `owner/repo` format |
 | `--days` | `7` | Inclusive UTC lookback window (`1`–`30` days) |
 | `--start`, `--end` | Today (UTC) | Explicit `YYYY-MM-DD` merge dates (overrides `--days`, max 30-day span) |
 | `--raw-dir` | `data/raw` | Root folder for raw PR JSON files and `manifest.json` |
@@ -85,92 +131,58 @@ Key flags:
 | `--chunk-days` | `5` | GitHub Search API window size in days |
 | `--limit` | None | Optional cap on PRs fetched (useful for smoke tests) |
 | `--refresh` | Off | Re-download PRs even if already cached locally |
-| `--skip-extract` | Off | Reuse cached raw PR files (defaults to `manifest.json` window when it matches `--repo` and no dates are passed; omits mismatched manifest stats from reports) |
+| `--skip-extract` | Off | Reuse cached raw PR files (uses `manifest.json` window when it matches `--repo` and no dates are passed) |
 | `--skip-transform` | Off | Reuse existing `pr_compliance.json` |
 | `--skip-report` | Off | Skip CSV/Parquet exports, chart, and `summary.md` |
 | `--no-prompt` | Off | Disable interactive setup and dashboard launch prompts |
-| `--launch-dashboard` | Off | Start the Streamlit dashboard automatically after completion |
+| `--launch-dashboard` | Off | Open the Streamlit dashboard automatically after completion |
 
-Individual stages can also be run directly:
+Individual stages can also be executed directly:
 
 ```powershell
 python -m src.extract --repo owner/repo --days 2 --limit 5
-python -m src.transform --start 2026-12-07 --end 2026-12-13  # auto-detects when one repo is cached under data/raw
-python -m src.report                                          # auto-detects manifest.json from PR URLs under --raw-root
+python -m src.transform --repo owner/repo --start YYYY-MM-DD --end YYYY-MM-DD
+python -m src.report
 ```
 
-## Interactive Dashboard
+## Compliance Rules & Known Limitations
 
-Launch the Streamlit dashboard anytime after running the pipeline:
+- **Pre-merge review cutoff:** Reviews submitted after `merged_at` and unsubmitted `PENDING` drafts are ignored. Plain `COMMENTED` notes do not overwrite earlier verdicts; `DISMISSED` clears an earlier verdict without adding approval.
+- **Automated checks:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`), and duplicate named commit statuses keep the newest entry. Both `success` and `skipped` conclusions pass; `neutral`, `cancelled`, incomplete runs, and PRs with zero checks configured fail.
+- **Conservative check scope:** Reading branch-protection required-check rules via the GitHub API typically requires admin access. Without it, all reported check runs and external commit statuses on the head commit are evaluated rather than only required checks—so some check-only failures may reflect non-blocking jobs.
+- **Check timing:** Unlike reviews, automated checks are evaluated from the latest snapshot retrieved at extract time (not filtered to `completed_at <= merged_at`).
+- **Cross-API labels:** Check runs and commit statuses are deduplicated separately within each endpoint, so tools that report the same job to both endpoints can appear twice in `failed_checks` without changing the pass/fail verdict.
+- **API limits:** Extraction caps each run at 30 inclusive UTC days, splits search windows that hit GitHub's 1,000-result cap, and retries transient/rate-limit errors automatically.
 
-```powershell
-python -m streamlit run src/app.py
-```
+## Troubleshooting
 
-If raw files live outside `data/raw`, pass the custom folder after `--` (`main.py --launch-dashboard` forwards this automatically):
+- **Missing or invalid token:** Verify `.env` exists in the project root with a valid `GITHUB_TOKEN`.
+- **No PRs found / empty report error:** If a quiet window has zero merged PRs, `src/report.py` stops instead of generating blank charts. Pick a wider date window (up to 30 days) or a more active repository.
+- **Missing bot-review columns warning in dashboard:** If loading an older processed file, run `python main.py --repo owner/repo --skip-extract --no-prompt` once offline to add them.
+- **Running tests:** Run the offline unit test suite (`111` tests) with:
 
-```powershell
-python -m streamlit run src/app.py -- --raw-root path/to/raw
-```
-
-Open `http://localhost:8501` in your browser. Features include:
-
-- **Compliance strictness toggle** (sidebar): Switch live between **Strict** (default), **Allow Self-Merge**, and **Allow Self-Merge + Bot Reviews**. KPIs, charts, risk signals, top non-compliant authors, the PR table, and the CSV export recalculate instantly with a banner showing exact override counts vs `Strict`.
-  - If an older processed file lacks bot-review tracking columns (`bot_approver_count`, `bot_approved_on_older_commit`), run `python main.py --repo owner/repo --skip-extract --no-prompt` once offline to populate them with zero API calls.
-- **Quick-range presets (UTC):** `1D`, `7D`, `14D`, `30D`, `All`, and `Custom` segmented controls scoped automatically to the loaded dataset's date span.
-- **Gap warnings & filters:** Flags calendar days inside the selected range with zero merged PRs, and filters by date range, compliance status, bot-authored PRs, author (grouping missing/deleted logins as `(deleted)`), and text search (PR #, title, author, or failure reason).
-- **Charts & export:** Auto-bucketed compliance-over-time chart (6-hour UTC buckets up to 3 days, daily up to 21 days, Monday-aligned weekly above 21 days), control pass/fail breakdown, risk signal metrics, top 10 authors table, clickable PR links, and filtered CSV download (`pr_compliance_filtered.csv`).
-
-## VS Code Launch Configurations
-
-Open **Run and Debug** (`Ctrl+Shift+D`) to run any preset defined in `.vscode/launch.json`:
-
-- **PR Pipeline (Interactive)** — launches `main.py` with interactive terminal prompts
-- **PR Pipeline (Quick Pick -> Dashboard)** — prompts for `owner/repo` and lookback window (`1`, `7`, `14`, or `30` days), then opens the dashboard
-- **PR Pipeline (Offline Only -> Dashboard)** — skips extraction, reuses cached files, and opens the dashboard
-- **Launch Dashboard Only** — starts `streamlit run src/app.py` directly
-
-## Testing
-
-Run the full offline test suite (`111` unit tests across extraction, transformation, reporting, dashboard helpers, and CLI orchestration):
-
-```powershell
-python -m pytest -q
-```
-
-In VS Code, use the **Testing** beaker icon or `python -m pytest` rather than the editor's top-right Run Python File button so imports resolve from the project root.
-
-## Compliance Rules & Limitations
-
-- **Strict baseline (default):** Requires at least 1 pre-merge human `APPROVED` review on the final commit (`head_sha`), zero unresolved human `CHANGES_REQUESTED`, and all automated checks passing.
-- **Relaxed dashboard policies:** **Allow Self-Merge** also passes PRs merged by their author (`merged_by == author`) without another human approval. **Allow Self-Merge + Bot Reviews** additionally counts pre-merge bot `APPROVED` reviews on `head_sha`. Unresolved human change requests and failing checks still fail across all modes, and bot `CHANGES_REQUESTED` does not retroactively fail PRs that already passed `Strict`.
-- **Pre-merge review cutoff:** Reviews submitted after `merged_at` and unsubmitted `PENDING` drafts are ignored. Plain `COMMENTED` reviews do not overwrite decisive verdicts; `DISMISSED` clears an earlier verdict without adding approval.
-- **Automated checks:** Re-run GitHub Actions jobs are deduplicated by job `name` (keeping the highest numeric `id`), and duplicate named commit statuses keep the newest entry. Both `success` and `skipped` conclusions pass; `no_checks_configured` fails.
-- **Conservative check scope:** Branch-protection required-check rules typically require admin access to read via the GitHub API, so every reported check run and external commit status is evaluated rather than only required checks. Some check-only failures may therefore reflect non-blocking jobs.
-- **Caching & API safety:** `src/extract.py` caps windows at 30 inclusive UTC days, saves one raw JSON per PR, skips already-cached PRs on re-runs, splits search windows meeting or exceeding GitHub's 1,000-result cap, and retries transient failures with rate-limit backoff.
+  ```powershell
+  python -m pytest -q
+  ```
 
 ## Project Structure
 
 ```text
 pr-compliance-pipeline/
-├── .vscode/launch.json       # VS Code Run & Debug configurations
-├── docs/design.md            # Architecture and edge-case rules
+├── .vscode/launch.json       # VS Code Run & Debug presets
+├── docs/design.md            # Technical architecture and edge-case rules
+├── explore.py                # One-shot API diagnostic script
 ├── main.py                   # Interactive CLI & full pipeline runner
-├── reports/                  # compliance_chart.png and summary.md
+├── reports/                  # Latest generated compliance_chart.png and summary.md
 ├── src/
 │   ├── app.py                # Streamlit interactive dashboard
 │   ├── extract.py            # GitHub API extractor (1-30 day guardrail)
 │   ├── report.py             # CSV/Parquet exports, chart, and summary.md
 │   ├── transform.py          # Review & check rules (+ bot review tracking)
-│   └── utils.py              # Shared defaults, repo/path helpers, logging, token loader, atomic JSON
-├── tests/
-│   ├── test_app.py
-│   ├── test_extract.py
-│   ├── test_main.py
-│   ├── test_report.py
-│   └── test_transform.py
+│   └── utils.py              # Shared defaults, repo/path helpers, logging, atomic JSON
+├── tests/                    # Offline pytest unit test suite
 ├── data/
-│   ├── raw/                  # Cached PR JSON bundles & manifest.json
-│   └── processed/            # pr_compliance.{json,csv,parquet}
+│   ├── raw/                  # Cached PR JSON bundles & manifest.json (per repo)
+│   └── processed/            # Latest pr_compliance.{json,csv,parquet}
 └── requirements.txt
 ```
